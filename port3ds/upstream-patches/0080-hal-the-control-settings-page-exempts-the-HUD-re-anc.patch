@@ -1,0 +1,119 @@
+From 06494b1ff8445aac4b7a5641875bff66be861aba Mon Sep 17 00:00:00 2001
+From: andot <mabingyao@gmail.com>
+Date: Fri, 25 Dec 2026 19:14:05 +0800
+Subject: [PATCH] hal: the control-settings page exempts the HUD re-anchor
+
+---
+ port/hal/message_compositor.cpp                  | 10 +++++++++-
+ src/_ZN7Message25DisplayControllerModeTextEt.cpp |  2 ++
+ src/func_ov075_0211763c.c                        |  4 ++++
+ src/func_ov075_02117918.c                        |  2 ++
+ 4 files changed, 17 insertions(+), 1 deletion(-)
+
+diff --git a/port/hal/message_compositor.cpp b/port/hal/message_compositor.cpp
+index 23e4fec14f..41c1d01ab6 100644
+--- a/port/hal/message_compositor.cpp
++++ b/port/hal/message_compositor.cpp
+@@ -253,6 +253,14 @@ extern unsigned char data_ov002_0210c3a8[];
+    (twodgpu_menu_live_default and its /alternatename) is gone: a defined LHS makes the alias inert and the guard refuses it. */
+ extern "C" int hal_menu_live(void);
+ 
++/* Issue 1: the control-settings page raises this while its designed 2D top
++   screen is up (src/), so the widescreen HUD re-anchor logic below leaves the
++   page's labels alone: it reads their OBJ sprites as the coin block and moves
++   a copy beside the title. Global on purpose: the scene TUs in src/ extern it
++   by name, and an extern inside the anonymous namespace would take internal
++   linkage and name a variable nothing defines. */
++int g_hud_elem_exempt = 0;
++
+ namespace {
+ 
+ /* WHICH HOST ROWS A DS ROW OCCUPIES. The 3D layer maps DS row y to host row
+@@ -4808,7 +4816,7 @@ extern "C" void port_message_composite_engine_a(void *fbp)
+     { static const bool e = std::getenv("SM64DS_HUD_ERASE_PROOF") != nullptr; g_hud_erase = e; }
+ #endif
+     if (host_setting_hud_layout() == 1 && bg0_3d_shown(dispcnt) && !ntr::present_native()
+-        && !lc_ov.live && !lc_ov.top_live) {
++        && !lc_ov.live && !lc_ov.top_live && !g_hud_elem_exempt) {
+         /* THE RACE TIMER (src/_ZN3HUD15RenderTimeTimerEv.cpp: x 0xa4..0xf0, y 0x16 / 0x1e) shares these rows, and its
+            pixels are not the coin counter's. The counter itself never reaches left of x 191 (icon of a three digit
+            count), so any sprite pixel at x 160..187 in the zone rows is the timer: leave the DS placement alone then. */
+diff --git a/src/_ZN7Message25DisplayControllerModeTextEt.cpp b/src/_ZN7Message25DisplayControllerModeTextEt.cpp
+index 37c8f4c995..883a30c614 100644
+--- a/src/_ZN7Message25DisplayControllerModeTextEt.cpp
++++ b/src/_ZN7Message25DisplayControllerModeTextEt.cpp
+@@ -13,6 +13,7 @@ extern int _ZN3G2S13GetBG0CharPtrEv(void);
+ extern int _ZN3G2S12GetBG0ScrPtrEv(void);
+ extern void MultiStore_Int(int a, int b, int n);
+ extern void MultiStore16(int a, int b, int n);
++extern int g_hud_elem_exempt;
+ 
+ }
+ 
+@@ -21,6 +22,7 @@ void Message::DisplayControllerModeText(unsigned short n)
+     volatile int li;
+     volatile unsigned short ls;
+     int p, s;
++    g_hud_elem_exempt = 1;
+     data_0209d6d4 = n;
+     data_0209d660 = 0;
+     func_0201eaac();
+diff --git a/src/func_ov075_0211763c.c b/src/func_ov075_0211763c.c
+index 7263729a41..3ae82b32ad 100644
+--- a/src/func_ov075_0211763c.c
++++ b/src/func_ov075_0211763c.c
+@@ -7,6 +7,7 @@ extern void func_ov001_020ab41c(void *p);
+ extern void func_ov075_02116c38(void *self);
+ extern void func_02012790(int a);
+ extern void SetBg2Offset(int a, int b);
++extern int g_hud_elem_exempt;
+ extern unsigned short data_020a0e5a[];
+ 
+ void func_ov075_0211763c(void *thiz)
+@@ -47,6 +48,7 @@ void func_ov075_0211763c(void *thiz)
+             s[0xc8] = 0;
+             *(int *)(s + 0x268) = s[0x281];
+             SetBg2Offset(0, 0);
++            g_hud_elem_exempt = 0;
+             func_02012790(0x5b);
+         }
+         func_ov001_020ab41c(s + 0x70);
+@@ -66,6 +68,7 @@ void func_ov075_0211763c(void *thiz)
+             s[0xc8] = 0;
+             *(int *)(s + 0x268) = s[0x281];
+             SetBg2Offset(0x100, 0);
++            g_hud_elem_exempt = 0;
+             func_02012790(0x5b);
+         }
+         func_ov001_020ab41c(s + 0x94);
+@@ -85,6 +88,7 @@ void func_ov075_0211763c(void *thiz)
+             s[0xa4] = 0;
+             *(int *)(s + 0x268) = s[0x281];
+             SetBg2Offset(0, 0x100);
++            g_hud_elem_exempt = 0;
+             func_02012790(0x5b);
+         }
+         func_ov001_020ab41c(s + 0xb8);
+diff --git a/src/func_ov075_02117918.c b/src/func_ov075_02117918.c
+index 31920d022f..b31a28c673 100644
+--- a/src/func_ov075_02117918.c
++++ b/src/func_ov075_02117918.c
+@@ -8,6 +8,7 @@ extern void SetBg2Offset(int a, int b);
+ extern void func_02033bb8(int a);
+ extern void _ZN3G2x18SetBlendBrightnessEPVtts(void *p, unsigned short a, s16 b);
+ extern void func_02020304(void);
++extern int g_hud_elem_exempt;
+ 
+ extern unsigned char data_020a0e40[];
+ extern unsigned char data_0209f4ae[];
+@@ -24,6 +25,7 @@ void func_ov075_02117918(char *self)
+     int v;
+     char *p;
+ 
++    g_hud_elem_exempt = 1;
+     i = 0;
+     p = self + 0x70;
+     v = 0x30;
+-- 
+2.56.1
+
