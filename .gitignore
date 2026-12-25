@@ -13,3 +13,10 @@ port3ds/builder/mac/build/
 
 # Python
 __pycache__/
+/build-pcprobe
+/build3ds-wide
+/port-0.9.1
+/port3ds/builder/builder-files
+/build3ds
+*.log
+port3ds/builder/SM64DS-Enhanced-Builder.exe
