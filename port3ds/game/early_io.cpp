@@ -14,12 +14,32 @@
 #include <sys/iosupport.h>
 #include <sys/stat.h>
 
+// The early log follows the SAME rule as the main log (console_tee.cpp): a
+// developer's run carries env.txt, so its log is on; a player's console has
+// none, so it stays quiet. GAME3DS_LOG=1/0 says it either way. Without this a
+// plain launch still opened the card every boot just to write marks.
+static bool early_log_on()
+{
+    static int state = -1;   // -1 undecided, 1 on, 0 off
+    if (state >= 0) return state != 0;
+    const char *want = getenv("GAME3DS_LOG");
+    if (want) {
+        state = want[0] != '0';
+    } else {
+        FILE *probe = fopen("sdmc:/sm64ds3ds/env.txt", "r");
+        state = probe != nullptr;
+        if (probe) fclose(probe);
+    }
+    return state != 0;
+}
+
 // Progress marks before the main log exists, appended to
 // sdmc:/sm64ds3ds/game3ds_early.log and flushed one at a time (libctru mounts
 // the SD card before the static initializers run). The file stays open because
 // an SD open + close costs 30-40 ms and every boot step logs a mark.
 extern "C" void game3ds_early_mark(const char *what)
 {
+    if (!early_log_on()) return;
     // emptied by the first mark, then appended to (early_write below appends
     // to the same file through its own opens)
     static FILE *f = [] {
@@ -40,6 +60,7 @@ const devoptab_t *g_std_out, *g_std_err;
 devoptab_t g_early_dev;
 ssize_t early_write(struct _reent *, void *, const char *ptr, size_t len)
 {
+    if (!early_log_on()) return (ssize_t)len;
     FILE *f = fopen("sdmc:/sm64ds3ds/game3ds_early.log", "a");
     if (f) { fwrite(ptr, 1, len, f); fclose(f); }
     return (ssize_t)len;

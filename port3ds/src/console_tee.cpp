@@ -114,14 +114,28 @@ void make_parent_dirs(const char *path)
 
 bool console_tee_open(const char *path)
 {
+    // A run with an env.txt is a developer's, so its log is on; a player's
+    // console has none, so its log is off (the log only slows the game down).
+    // GAME3DS_LOG=1/0 in env.txt says it either way.
+    const char *want = getenv("GAME3DS_LOG");
+    bool on;
+    if (want) {
+        on = want[0] != '0';
+    } else {
+        FILE *probe = fopen("sdmc:/sm64ds3ds/env.txt", "r");
+        on = probe != nullptr;
+        if (probe) fclose(probe);
+    }
     g_console = devoptab_list[STD_OUT];
-    make_parent_dirs(path);
-    g_log = fopen(path, "w");
+    if (on) {
+        make_parent_dirs(path);
+        g_log = fopen(path, "w");
+    }
 
     LightLock_Init(&g_lock);
     LightLock_Init(&g_io);
     LightEvent_Init(&g_wake, RESET_ONESHOT);
-    if (g_log) {
+    if (on && g_log) {
         // Below the game thread, on its core: it only runs while the game
         // waits (for core 2, for the vblank), and then mostly waits on FS.
         s32 prio = 0x30;

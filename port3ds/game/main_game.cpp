@@ -1812,14 +1812,21 @@ int sm64ds_smoke_main(void)
 {
     game3ds_early_mark("main");
     // Print which build wrote this log: the top screen's tier and when this file
-    // was compiled.
+    // was compiled. GAME3DS_BUILD_TAG is bumped every shipped .cia so a log can
+    // prove which build ran it (main_game.cpp's own __DATE__ is stale whenever
+    // this file is not recompiled).
+#ifndef GAME3DS_BUILD_TAG
+#define GAME3DS_BUILD_TAG "v124"
+#endif
 #if defined(NTR_WIDE_3DS) && defined(__OPTIMIZE_SIZE__)
-    printf("[build] wide (400x240 top screen), main_game.cpp compiled %s %s, the decomp at -Os\n",
-           __DATE__, __TIME__);
+    printf("[build] wide (400x240 top screen), build %s, main_game.cpp compiled %s %s, the decomp at -Os\n",
+           GAME3DS_BUILD_TAG, __DATE__, __TIME__);
 #elif defined(NTR_WIDE_3DS)
-    printf("[build] wide (400x240 top screen), main_game.cpp compiled %s %s\n", __DATE__, __TIME__);
+    printf("[build] wide (400x240 top screen), build %s, main_game.cpp compiled %s %s\n",
+           GAME3DS_BUILD_TAG, __DATE__, __TIME__);
 #else
-    printf("[build] 4:3 (320x240 top screen), main_game.cpp compiled %s %s\n", __DATE__, __TIME__);
+    printf("[build] 4:3 (320x240 top screen), build %s, main_game.cpp compiled %s %s\n",
+           GAME3DS_BUILD_TAG, __DATE__, __TIME__);
 #endif
     // Use the DS's two screens: the menus in their own layout and the sub engine
     // on the bottom screen. Both settings are cached on first read, so set them
