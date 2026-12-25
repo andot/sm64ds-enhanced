@@ -45,6 +45,7 @@ import time
 
 TITLE = 'Super Mario 64 DS Enhanced'
 TITLE_KOREAN = 'Super Mario 64 DS Enhanced (Korean)'
+TITLE_CHINESE = 'Super Mario 64 DS Enhanced (Chinese)'
 TITLE_KOREAN_HANGUL = '\uc288\ud37c \ub9c8\ub9ac\uc624 64 DS Enhanced'   # in the Korean slot
 TITLE_JAPANESE = '\u30b9\u30fc\u30d1\u30fc\u30de\u30ea\u30aa64DS Enhanced'   # in the Japanese slot
 AUTHOR = 'ethanseagull'
@@ -453,9 +454,10 @@ LANGUAGES = {   # code: (name, the DS language the game runs as, the second dump
     'en': ('English', 1, None), 'fr': ('French', 2, None), 'de': ('German', 3, None),
     'it': ('Italian', 4, None), 'es': ('Spanish', 5, None),
     'ja': ('Japanese', 1, 'ASMJ'), 'ko': ('Korean', 5, 'ASMK'), 'en-us': ('American English', 1, 'ASME'),
+    'zh': ('Chinese', 5, 'ASMC'),
 }
 DUMP_LANGUAGE = {v[2]: k for k, v in LANGUAGES.items() if v[2]}   # a second dump's game code: its language
-REGION = {'ASMJ': 'Japanese', 'ASMK': 'Korean', 'ASME': 'American'}
+REGION = {'ASMJ': 'Japanese', 'ASMK': 'Korean', 'ASME': 'American', 'ASMC': 'Chinese'}
 
 
 def edition_title(language):
@@ -464,6 +466,8 @@ def edition_title(language):
         return TITLE
     if language == 'ko':
         return TITLE_KOREAN
+    if language == 'zh':
+        return TITLE_CHINESE
     return f'{TITLE} ({LANGUAGES[language][0]})'
 
 
@@ -695,6 +699,17 @@ def narc_replace(narc, new):
 # (the Korean art is in the Spanish slot, which the game then uses), and
 # korean.bin, its arm9's font and text tables (game/korean.cpp reads it).
 
+# The controller-settings screen's picture files, as members of the two 2D
+# archives (the runtime serves file ids from inside the cached NARC images).
+MODE_SCREEN_FILES = (
+    'data/2D_cad/EUR/SPA/d_2d_upr_play_mode_select_S_ncg.bin',
+    'data/2D_cad/d_2d_upr_play_modeA_select_nsc.bin',
+    'data/2D_cad/d_2d_upr_play_modeB_select_nsc.bin',
+    'data/2D_cad/d_2d_upr_play_modeC_select_nsc.bin',
+    'data/2D_cad/d_2d_upr_play_mode_select_ncl.bin',
+)
+
+
 KOREAN_FILES = (
     'ARCHIVE/c2d.narc', 'ARCHIVE/ces.narc', 'ARCHIVE/en1.narc',
     'data/2D_cad/EUR/SPA/d_2d_cmn_icon_S_ncg.bin', 'data/2D_cad/EUR/SPA/d_2d_staff_roll_cake_8bit_S_ncg.bin',
@@ -740,9 +755,11 @@ def korean_extract(kb, log):
         if len(part) != size or sha256(part) != want or files_sha(files, KOREAN_FILES) != KOREAN_FILES_SHA:
             raise not_that_cartridge('ko')
         body += part + bytes(padded - size)
+    pal, chr_ = title_logo_blocks(kb, 'Korean')
+    body += pal + chr_
     head = b'SM64DS-KOREAN' + bytes(3) + struct.pack('<II', 1, 0x20 + len(body)) + bytes(8)
     log(f'    the Korean text: {len(files)} files and the font, checksums OK')
-    return {'files': files, 'korean.bin': head + bytes(body)}
+    return {'files': files, 'korean.bin': head + bytes(body), 'ctrl.bin': ctrl_bin(kb, 'ko')}
 
 
 KOREAN_TEXBANK = 'data/DSMT/EUR/texBank_E.bmd'      # the Korean cartridge's (all its menu art)
@@ -824,8 +841,326 @@ def korean_apply(files, assets, ko, log):
                                                                  ko['files'][KOREAN_TEXBANK])
     changed = replace_files(files, assets, new, 'Korean')
     assets['korean.bin'] = ko['korean.bin']
+    assets['ctrl.bin'] = ko['ctrl.bin']
     assets['langpack.bin'] = langpack('ko')
     log(f'    {len(new)} files Korean, {changed} entries in the file table updated')
+
+
+# --- the Chinese (iQue / 神游) edition (Chinese.cs) --------------------------
+# From the Chinese cartridge (ASMC): its message bank (msg_data_zh.bin), its
+# texBank (which already holds the Chinese menu art), and chinese.bin, its
+# arm9's font and text tables (game/chinese.cpp reads it).
+#
+# The Chinese font is the same 1bpp format as the Korean one (32 bytes a code,
+# codes below 0x64 use one 8x16 glyph, 0x64 and up use two halves: a 16x16
+# character), but it has 1431 codes, and the bank keeps the European message
+# count (711), so no custom object-message-id table is needed.
+
+CHINESE_FILES = (
+    'data/DSMT/EUR/texBank_E.bmd',
+    'data/message/msg_data_zh.bin',
+)
+# Texture files the Chinese cartridge ships with Chinese art in, under the same
+# paths as the European ones, so they drop straight in: the title/file-menu
+# prompts, the player-select and game-over screens, the common icons.
+CHINESE_TEXTURES = (
+    'data/DSMT/EUR/title_demo_S_ncg.bin',
+    'data/DSMT/EUR/file_menu_S_ncg.bin',
+    'data/2D_cad/d_2d_upr_touch_to_select_nsc.bin',
+    'data/2D_cad/d_2d_game_over_ncg.bin',
+    'data/2D_cad/EUR/d_2d_scenario_player_select_S_ncg.bin',
+    'data/2D_cad/EUR/d_2d_scenario_player_select_course_number_BG_S_ncg.bin',
+    'data/2D_cad/EUR/d_2d_staff_roll_end_EUR_ncg.bin',
+    'data/2D_cad/EUR/SPA/d_2d_cmn_icon_S_ncg.bin',
+    'data/2D_cad/EUR/SPA/d_2d_staff_roll_cake_8bit_S_ncg.bin',
+    # the 2D UI archives (options / character-select / star-select screens);
+    # their member names are identical in both cartridges, so they drop in whole
+    'ARCHIVE/c2d.narc',
+    'ARCHIVE/ces.narc',
+    # the minigame (迷你游戏) assets
+    'MG/d_2d_mg_amida_face_S_ncg.bin', 'MG/d_2d_mg_bg_card2_ncg.bin',
+    'MG/d_2d_mg_bg_card2_nsc.bin', 'MG/d_2d_mg_bg_luigi1_ncg.bin',
+    'MG/d_2d_mg_bg_luigi1_nsc.bin', 'MG/d_2d_mg_bg_option_nsc.bin',
+    'MG/d_2d_mg_bg_pause_S_ncg.bin', 'MG/d_2d_mg_bg_pause_nsc.bin',
+    'MG/d_2d_mg_bg_slot_up_ncg.bin', 'MG/d_2d_mg_bg_slot_up_nsc.bin',
+    'MG/d_2d_mg_big_small_S_ncg.bin', 'MG/d_2d_mg_card_S_ncg.bin',
+    'MG/d_2d_mg_common_S_ncg.bin', 'MG/d_2d_mg_jump_S_ncg.bin',
+    'MG/d_2d_mg_menu_touch_S_ncg.bin', 'MG/d_2d_mg_option_S_ncg.bin',
+    'MG/d_2d_mg_pazzle_panel_S_ncg.bin', 'MG/d_2d_mg_slot_S_ncg.bin',
+    'MG/d_2d_mg_smart_ball_lay00_S_ncg.bin', 'MG/d_2d_mg_smart_ball_lay01_S_ncg.bin',
+    'MG/d_2d_mg_trampoline_S_ncg.bin', 'MG/d_2d_msg_1pair_S_ncg.bin',
+    'MG/d_2d_msg_2pair_S_ncg.bin', 'MG/d_2d_msg_3card_S_ncg.bin',
+    'MG/d_2d_msg_4card_S_ncg.bin', 'MG/d_2d_msg_5card_S_ncg.bin',
+    'MG/d_2d_msg_dislike_S_ncg.bin', 'MG/d_2d_msg_draw_S_ncg.bin',
+    'MG/d_2d_msg_esper_S_ncg.bin', 'MG/d_2d_msg_full_house_S_ncg.bin',
+    'MG/d_2d_msg_game_over_S_ncg.bin', 'MG/d_2d_msg_goal_S_ncg.bin',
+    'MG/d_2d_msg_hate_S_ncg.bin', 'MG/d_2d_msg_hi_score_S_ncg.bin',
+    'MG/d_2d_msg_level_S_ncg.bin', 'MG/d_2d_msg_level_clear_S_ncg.bin',
+    'MG/d_2d_msg_like_S_ncg.bin', 'MG/d_2d_msg_love_S_ncg.bin',
+    'MG/d_2d_msg_no_pair_S_ncg.bin', 'MG/d_2d_msg_perfect_S_ncg.bin',
+    'MG/d_2d_msg_quit_S_ncg.bin', 'MG/d_2d_msg_result_hi_score_S_ncg.bin',
+    'MG/d_2d_msg_retry_S_ncg.bin', 'MG/d_2d_msg_start_S_ncg.bin',
+    'MG/d_2d_msg_super_esper_S_ncg.bin', 'MG/d_2d_msg_time_over_S_ncg.bin',
+    'MG/d_2d_msg_too_bad_S_ncg.bin', 'MG/d_2d_msg_where_S_ncg.bin',
+    'MG/d_2d_msg_you_win_S_ncg.bin', 'MG/d_2d_thum_3_slot_ncg.bin',
+    'MG/d_2d_thum_jokyu_3_slot_ncg.bin', 'MG/d_2d_thum_lui_sagase_ncg.bin',
+    'MG/f_demo_back.bmd',
+)
+CHINESE_BANK = 'data/message/msg_data_zh.bin'
+CHINESE_TEXBANK = 'data/DSMT/EUR/texBank_E.bmd'
+# chinese.bin's parts out of the Chinese arm9: (address, size, sha256)
+CHINESE_ARM9 = (
+    (0x0208F360, 0xB2E0, 'c40befe5f6512f449e8b154b5e5929ec33b1b1ee68b56eedac122e3081bf5a36'),   # font (1431 codes)
+    (0x0209A640, 0x100, '474f87375556e7ebc18150a1436e3822faa8345f290fd3e3a1a0287676456a04'),     # widths
+    (0x0209A740, 0x100, '286254ebac58ce859a2736c8e271fef70dbba9ec64579951104fa6c7211b544c'),     # big widths
+    (0x0209A464, 0x54, 'cb7ba96be5590d2451ea21fba7cdae2bfe6888a4539630be3083de9661f71bd2'),      # the big font's codes (42 u16; a copy sits at 0x0209DE74)
+)
+# digit glyph codes and button icons (provisional; refine after hardware tests)
+CHINESE_DIGITS = (0, 1, 2, 3, 4, 5, 6, 7, 8, 9)
+CHINESE_ICONS = (0xAC, 0xB0, 0xB4, 0xB8, 0xBC, 0xC0, 0xC4)
+
+
+def title_logo_blocks(dump, tag):
+    """(556 palette bytes, 33392 character bytes) of the title screen logo out
+    of the cartridge's overlay 7: the seventh PALT block and the CHAR block of
+    the logo's size, padded or trimmed to the European sizes the port's overlay
+    data occupies."""
+    fnt_off, fnt_size, fat_off, fat_size, ovt_off, ovt_size = struct.unpack_from('<6I', dump, 0x40)
+    fat = [struct.unpack_from('<II', dump, fat_off + i * 8) for i in range(fat_size // 8)]
+    ov = None
+    for i in range(ovt_size // 32):
+        e = ovt_off + i * 32
+        if u32(dump, e) == 7:
+            fid = u32(dump, e + 24)
+            fl = u32(dump, e + 28) >> 24
+            s, en = fat[fid]
+            raw = dump[s:en]
+            ov = expand_blz(raw) if fl & 1 else raw
+    if ov is None:
+        raise BuildError(f'The {tag} dump has no overlay 7 for the title logo.')
+    pals, chrs = [], []
+    i = ov.find(b'PALT')
+    while i >= 0:
+        st = i - 16
+        if struct.unpack_from('<I', ov, st + 8)[0] == 556:
+            pals.append(ov[st:st + 556])
+        i = ov.find(b'PALT', i + 1)
+    i = ov.find(b'CHAR')
+    while i >= 0:
+        st = i - 16
+        sz = struct.unpack_from('<I', ov, st + 8)[0]
+        if sz in (33388, 33392, 33404):
+            chrs.append(ov[st:st + sz])
+        i = ov.find(b'CHAR', i + 1)
+    if len(pals) < 6 or not chrs:
+        raise BuildError(f'The {tag} dump has no title logo blocks in overlay 7.')
+    out = bytearray(33392)
+    out[:min(len(chrs[0]), 33392)] = chrs[0][:33392]
+    return bytes(pals[5]), bytes(out)
+
+
+# --- the controller-settings screen's top-screen label sprite lists ----------
+# The OAM templates Stage::PS_Render draws around the controller picture on the
+# top screen. The European lists index the European glyph tiles, so the Chinese
+# and Korean cartridges ship their own; ctrl.bin carries the three lists
+# (standard / touch / dual-hand) and the runtime points the game's language-5
+# table at them. (offset, length, sha256) inside decompressed overlay 1.
+# Each edition's overlay 1 carries five such pointer tables (the European one
+# has five too: languages 5/4/3/2 plus the default); four of the five mirror
+# the European tables entry-for-entry, and the first -- the language-5 slot
+# Stage::PS_Render's GetOwnerLanguage()==5 path indexes, and the one
+# load_ctrl_lists() overrides -- is the edition's own: standard/touch/dual-hand
+# label lists over the edition's glyph tiles.
+CTRL_LISTS = {
+    'zh': ((0x1a04, 304, '5b58e73791618a3642b0684ffebbb8e247754bf2a11deb325d2fdb7b137f864a'),
+           (0x1934, 208, 'c8f83cf10599844a534b4132daa6ec85f6d05c6095ee1036b1cdb239a44988dc'),
+           (0x1b34, 344, '8ba6611d824999f72f9da6875f21958fee346bcf6875fba78e059b177bb3d54d')),
+    'ko': ((0x1c64, 496, 'c7085f466a2769cbb952d5c4809f80c27ba38e71bc8b9b145ba95bf0709c34ea'),
+           (0x1984, 336, '7f6399439a2df7ff3c433775f8329b809d2dead4e9e23efff2d8fa4740deb138'),
+           (0x1ad4, 400, '35edebc389e65268bc4769f420ad7e1246c0de4f8734f83adfd38459292e389a')),
+}
+
+
+def overlay1(cb, tag):
+    """The decompressed overlay 1 (the pause screen's code and data)."""
+    fnt_off, fnt_size, fat_off, fat_size, ovt_off, ovt_size, o7_off, o7_size = struct.unpack_from('<8I', cb, 0x40)
+    fat = [struct.unpack_from('<II', cb, fat_off + i * 8) for i in range(fat_size // 8)]
+    for i in range(ovt_size // 32):
+        e = ovt_off + i * 32
+        if u32(cb, e) == 1:
+            s, en = fat[u32(cb, e + 24)]
+            raw = cb[s:en]
+            return expand_blz(raw) if (u32(cb, e + 28) >> 24) & 1 else raw
+    raise BuildError(f'The {tag} dump has no overlay 1. Re-dump the cartridge.')
+
+
+def ctrl_bin(cb, tag):
+    """build/assets/ctrl.bin: the edition's three controller-mode label lists."""
+    ov = overlay1(cb, tag)
+    out = bytearray()
+    for off, size, want in CTRL_LISTS[tag]:
+        part = ov[off:off + size]
+        if len(part) != size or sha256(part) != want:
+            raise not_that_cartridge(tag)
+        out += struct.pack('<I', size) + part
+    return (b'SM64DS-CTRL' + bytes(5) + struct.pack('<II', 1, 0x20 + len(out)) + bytes(8) + bytes(out))
+
+
+def chinese_extract(cb, log):
+    """{'files': {path: bytes}, 'chinese.bin': bytes} out of the Chinese dump."""
+    arm9 = second_dump(cb, 'zh')
+    log(f'Super Mario 64 DS (ASMC, China), {round(len(cb) / 1048576)} MB')
+    files = nitro_files(cb, CHINESE_FILES + CHINESE_TEXTURES, 'Chinese')
+    missing = [p for p in CHINESE_FILES + CHINESE_TEXTURES if p not in files]
+    if missing:
+        raise BuildError(f"The Chinese dump has no {missing[0]}. Re-dump the cartridge.")
+    body = bytearray()
+    for addr, size, want in CHINESE_ARM9:
+        o = addr - 0x02004000
+        part = arm9[o:o + size]
+        if len(part) != size or sha256(part) != want:
+            raise not_that_cartridge('zh')
+        body += part
+    # digits (10 u16) and icons (8 bytes, 7 used)
+    for d in CHINESE_DIGITS:
+        body += struct.pack('<H', d)
+    body += bytes(CHINESE_ICONS) + bytes(1)
+    pal, chr_ = title_logo_blocks(cb, 'Chinese')
+    body += pal + chr_
+    head = b'SM64DS-CHINESE' + bytes(2) + struct.pack('<II', 1, 0x20 + len(body)) + bytes(8)
+    log(f'    the Chinese text: {len(files)} files and the font, checksums OK')
+    return {'files': files, 'chinese.bin': head + bytes(body), 'ctrl.bin': ctrl_bin(cb, 'zh')}
+
+
+def _bmd_find(dec, table_off, count_off, stride, name):
+    """(data_offset, size) of the texture/palette entry called name, or (0,0)."""
+    cnt = u32(dec, count_off)
+    tbl = u32(dec, table_off)
+    if tbl == 0 or cnt == 0 or cnt > 200 or tbl >= len(dec):
+        return 0, 0
+    for i in range(cnt):
+        e = tbl + i * stride
+        if e + stride > len(dec):
+            break
+        no = u32(dec, e)
+        if no >= len(dec):
+            continue
+        end = dec.find(b'\0', no)
+        if dec[no:end] == name.encode('ascii'):
+            return u32(dec, e + 4), u32(dec, e + 8)
+    return 0, 0
+
+
+def _zh_title_menu_unswap(buf, name):
+    """Put the Chinese title picture's buttons where the menu samples them.
+
+    The Chinese cartridge's title picture paints the mini-game button over
+    the corner the menu samples for the wrench, and the wrench over the
+    corner the menu samples for the mini-game, so the title menu shows the
+    two swapped. The picture is 128x128 at 8bpp and the menu samples the
+    bottom-right button as a 64x40 at (0,80) and the top-right one as a
+    32x32 at (96,0). Move the mini-game button (64x40 at (64,0)) into the
+    first slot, move the wrench button (32x32 at (0,80)) into the second,
+    and blank the leftovers."""
+    off, size = _bmd_find(buf, 0x18, 0x14, 20, name)
+    if not off or size != 0x4000:
+        return
+    tex = bytearray(buf[off:off + size])
+    mini = [bytes(tex[y * 128 + 64:y * 128 + 128]) for y in range(40)]
+    wrench = [bytes(tex[(80 + y) * 128:(80 + y) * 128 + 32]) for y in range(32)]
+    for y in range(40):
+        tex[(80 + y) * 128:(80 + y) * 128 + 64] = mini[y]
+    for y in range(40):
+        tex[y * 128 + 64:y * 128 + 128] = bytes(64)
+    for y in range(32):
+        tex[y * 128 + 96:y * 128 + 128] = wrench[y]
+    for y in range(80, 112):
+        tex[y * 128 + 64:y * 128 + 96] = bytes(32)
+    buf[off:off + size] = tex
+
+
+def chinese_texbanks(eu_e, eu_s, zh_e):
+    """The title menu's texture banks for the Chinese edition.
+
+    The Chinese cartridge's texBank_E numbers its pictures differently
+    (title_menu_U where the European has title_menu_E, and no title_opt_ok at
+    all), so its file cannot replace the European one: the game's loader looks
+    the European names up and crashes on a miss. Instead the European banks
+    keep their structure and the Chinese cartridge's picture data goes into
+    the matching European slots (same sizes), like the Korean edition's
+    compositing. texBank_S gets the Chinese title and file menu pictures too,
+    since the game runs in the Spanish slot and its menus come from there."""
+    e = bytearray(lz77(eu_e))
+    s = bytearray(lz77(eu_s))
+    z = lz77(zh_e)
+    # texBank_E: textures (table 0x18, count 0x14, stride 20)
+    for en, zn in (("file_menu_U", "file_menu_U"), ("wallpaper_logo_U", "wallpaper_logo_U"),
+                   ("title_menu_E", "title_menu_U"), ("title_option_EU", "title_option_U")):
+        eo, es = _bmd_find(e, 0x18, 0x14, 20, en)
+        zo, zs = _bmd_find(z, 0x18, 0x14, 20, zn)
+        if eo and zo and es == zs:
+            e[eo:eo + es] = z[zo:zo + zs]
+    _zh_title_menu_unswap(e, 'title_menu_E')
+    # texBank_E: palettes (table 0x20, count 0x1C, stride 16); the Chinese
+    # cartridges use fewer colours, so copy the shorter one's prefix
+    for en, zn in (("file_menu_U_pl", "file_menu_U_pl"), ("title_menu_E_pl", "title_menu_U_pl"),
+                   ("title_option_pl", "title_option_U_pl"), ("wallpaper_logo_U", "wallpaper_logo_U_pl")):
+        eo, es = _bmd_find(e, 0x20, 0x1C, 16, en)
+        zo, zs = _bmd_find(z, 0x20, 0x1C, 16, zn)
+        if eo and zo:
+            m = min(es, zs)
+            e[eo:eo + m] = z[zo:zo + m]
+    # the OK button: the European title_opt_ok holds two buttons (the English
+    # slot's "O.K.!" and the Spanish slot's "LISTO") and the game runs in the
+    # Spanish slot, so it draws the LISTO. The Chinese cartridge bakes its
+    # 确定! into title_option_U's bottom-right 64x32, so copy that into both
+    # buttons of title_opt_ok, like the Korean edition does.
+    zo, zs = _bmd_find(z, 0x18, 0x14, 20, 'title_option_U')
+    eo, es = _bmd_find(e, 0x18, 0x14, 20, 'title_opt_ok')
+    if zo and eo and es == 0x2000:
+        ok = bytearray(0x2000)
+        for y in range(32):
+            row = z[zo + (32 + y) * 256 + 192:zo + (32 + y) * 256 + 256]
+            ok[y * 256 + 8:y * 256 + 72] = row
+            ok[y * 256 + 96:y * 256 + 160] = row
+        e[eo:eo + 0x2000] = ok
+    # and its palette: the Chinese cartridge's title_option_U_pl (136 colours)
+    # colours the 确定! button; the European title_opt_ok palette is longer, so
+    # copy the Chinese prefix over it.
+    zo, zs = _bmd_find(z, 0x20, 0x1C, 16, 'title_option_U_pl')
+    eo, es = _bmd_find(e, 0x20, 0x1C, 16, 'title_opt_ok')
+    if zo and eo:
+        m = min(es, zs)
+        e[eo:eo + m] = z[zo:zo + m]
+    # texBank_S: the Chinese title and file menu pictures (same sizes)
+    for en, zn in (("title_menu_S", "title_menu_U"), ("file_menu_S", "file_menu_U")):
+        so, ss = _bmd_find(s, 0x18, 0x14, 20, en)
+        zo, zs = _bmd_find(z, 0x18, 0x14, 20, zn)
+        if so and zo and ss == zs:
+            s[so:so + ss] = z[zo:zo + zs]
+    _zh_title_menu_unswap(s, 'title_menu_S')
+    for en, zn in (("title_menu_S_pl", "title_menu_U_pl"), ("file_menu_S_pl", "file_menu_U_pl")):
+        so, ss = _bmd_find(s, 0x20, 0x1C, 16, en)
+        zo, zs = _bmd_find(z, 0x20, 0x1C, 16, zn)
+        if so and zo:
+            m = min(ss, zs)
+            s[so:so + m] = z[zo:zo + m]
+    return lz77_wrap(bytes(e)), lz77_wrap(bytes(s))
+
+
+def chinese_apply(files, assets, zh, log):
+    """The Chinese files over the European ones."""
+    new = {p: zh['files'][p] for p in CHINESE_TEXTURES}
+    for p in BANK_SLOTS:
+        new[p] = zh['files'][CHINESE_BANK]
+    tex_s = 'data/DSMT/EUR/texBank_S.bmd'
+    new[CHINESE_TEXBANK], new[tex_s] = chinese_texbanks(files[CHINESE_TEXBANK], files[tex_s],
+                                                        zh['files'][CHINESE_TEXBANK])
+    changed = replace_files(files, assets, new, 'Chinese')
+    assets['chinese.bin'] = zh['chinese.bin']
+    assets['ctrl.bin'] = zh['ctrl.bin']
+    assets['langpack.bin'] = langpack('zh')
+    log(f'    {len(new)} files Chinese, {changed} entries in the file table updated')
 
 
 # --- the Japanese and American editions (Languages.cs) ----------------------
@@ -2604,7 +2939,7 @@ def build(rom, output, options, log, progress, keep=False, tool=None, second=Non
             raise BuildError(f'The second dump could not be read: {e.strerror}.')
         have = sb[12:16].decode('ascii', 'replace') if len(sb) >= 16 else ''
         if have not in DUMP_LANGUAGE:
-            raise BuildError(f'The second dump is not the Japanese (ASMJ), Korean (ASMK) or American (ASME) Super '
+            raise BuildError(f'The second dump is not the Japanese (ASMJ), Korean (ASMK), Chinese (ASMC) or American (ASME) Super '
                              f"Mario 64 DS (its game code is {re.sub('[^ -~]', '.', have) or 'missing'}).")
         if language is None:
             language = DUMP_LANGUAGE[have]
@@ -2638,6 +2973,10 @@ def build(rom, output, options, log, progress, keep=False, tool=None, second=Non
             progress(71, 'Reading the Korean text...')
             log('Extracting the Korean text from your Korean dump...')
             korean_apply(files, assets, korean_extract(sb, sub), sub)
+        elif language == 'zh':
+            progress(71, 'Reading the Chinese text...')
+            log('Extracting the Chinese text from your Chinese (ASMC) dump...')
+            chinese_apply(files, assets, chinese_extract(sb, sub), sub)
         elif language in ('ja', 'en-us'):
             name = LANGUAGES[language][0]
             progress(71, f'Reading the {name} text...')
@@ -2654,7 +2993,11 @@ def build(rom, output, options, log, progress, keep=False, tool=None, second=Non
         names = ('files.tsv', 'handles.tsv', 'nitrofs.tsv', 'nitrofs_fat.bin', 'nitrofs_fnt.bin',
                  'nitrofs_ovt9.bin', 'romdata.bin', 'romdata.manifest')
         if language:
-            names += ('langpack.bin',) + (('korean.bin',) if language == 'ko' else ())
+            names += ('langpack.bin',)
+            if language == 'ko':
+                names += ('korean.bin', 'ctrl.bin')
+            elif language == 'zh':
+                names += ('chinese.bin', 'ctrl.bin')
         for name in names:
             if name not in assets:
                 raise BuildError(f'The extraction did not produce {name}. Try again; if it happens again, the dump '

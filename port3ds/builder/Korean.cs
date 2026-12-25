@@ -3,8 +3,10 @@
 // ROM's code, so the Korean edition is built from both dumps: the European one
 // as for the European edition, and from the Korean cartridge (ASMK) its message
 // bank, the graphics it changed (the Korean art is in the Spanish slot, which
-// the game then uses), its title menu's pictures, and korean.bin, its arm9's
-// font and text tables (the game's game/korean.cpp reads it).
+// the game then uses), its title menu's pictures, korean.bin (its arm9's font
+// and text tables, and the title logo, which game/korean.cpp reads), and
+// ctrl.bin (the controller screen's label lists, which the game's ctrl code
+// reads).
 using System;
 using System.Collections.Generic;
 using System.IO;
@@ -51,13 +53,23 @@ namespace Sm64dsEnhanced
             "63027dc0325e47496c74e01cfea8e4bed36aabe0acd59074dd5d3e8722fc09aa",   // the digits
             "92cf5aafe424f7ec58490a1d92246f61c4832cc1d769a4a48fa2731372ce95c5",   // the message ids
         };
+        // ctrl.bin's three controller-mode label lists in the Korean overlay 1:
+        // offset, size, sha256 (sm64ds_builder.py's CTRL_LISTS['ko']).
+        static readonly uint[] CtrlOff = { 0x1c64, 0x1984, 0x1ad4 };
+        static readonly int[] CtrlSize = { 496, 336, 400 };
+        static readonly string[] CtrlSha = {
+            "c7085f466a2769cbb952d5c4809f80c27ba38e71bc8b9b145ba95bf0709c34ea",
+            "7f6399439a2df7ff3c433775f8329b809d2dead4e9e23efff2d8fa4740deb138",
+            "35edebc389e65268bc4769f420ad7e1246c0de4f8734f83adfd38459292e389a",
+        };
         // FilesSha of the retail cartridge
         const string RetailFilesSha = "040ed1bab9155b35457bc54335e1816943623f41635b9101b630811e1eac1599";
 
         public class Data
         {
             public Dictionary<string, byte[]> Files;
-            public byte[] Bin;   // korean.bin
+            public byte[] Bin;    // korean.bin
+            public byte[] Ctrl;   // ctrl.bin
         }
 
         static void Fail(string text) { throw new BuildError(text); }
@@ -118,6 +130,8 @@ namespace Sm64dsEnhanced
                 body.Write(arm9, o, PartSize[i]);
                 body.Write(new byte[PartPadded[i] - PartSize[i]], 0, PartPadded[i] - PartSize[i]);
             }
+            var logo = TitleLogo(kb);
+            body.Write(logo, 0, logo.Length);
             var bin = new MemoryStream();
             var magic = Encoding.ASCII.GetBytes("SM64DS-KOREAN");
             bin.Write(magic, 0, magic.Length);
@@ -127,7 +141,57 @@ namespace Sm64dsEnhanced
             bin.Write(new byte[8], 0, 8);
             body.WriteTo(bin);
             log("    the Korean text: " + files.Count + " files and the font, checksums OK");
-            return new Data { Files = files, Bin = bin.ToArray() };
+            var ctrl = Languages.CtrlBin(kb, CtrlOff, CtrlSize, CtrlSha, "ko");
+            return new Data { Files = files, Bin = bin.ToArray(), Ctrl = ctrl };
+        }
+
+        static int IndexOf(byte[] b, string s, int from)
+        {
+            var t = Encoding.ASCII.GetBytes(s);
+            for (int i = from; i + t.Length <= b.Length; i++)
+            {
+                bool ok = true;
+                for (int j = 0; j < t.Length; j++) if (b[i + j] != t[j]) { ok = false; break; }
+                if (ok) return i;
+            }
+            return -1;
+        }
+
+        // The title screen logo out of overlay 7: its 556-byte palette (the sixth
+        // PALT block) and its character tiles (the CHAR of the logo's size, padded
+        // or trimmed to the 33392 the port's overlay data occupies).
+        static byte[] TitleLogo(byte[] dump)
+        {
+            var ov = Languages.Overlay(dump, 7);
+            var pals = new List<byte[]>();
+            for (int i = IndexOf(ov, "PALT", 0); i >= 0; i = IndexOf(ov, "PALT", i + 1))
+            {
+                int st = i - 16;
+                if (U32(ov, st + 8) == 556)
+                {
+                    var p = new byte[556];
+                    Array.Copy(ov, st, p, 0, 556);
+                    pals.Add(p);
+                }
+            }
+            byte[] chr = null;
+            for (int i = IndexOf(ov, "CHAR", 0); i >= 0; i = IndexOf(ov, "CHAR", i + 1))
+            {
+                int st = i - 16;
+                uint sz = U32(ov, st + 8);
+                if (sz == 33388 || sz == 33392 || sz == 33404)
+                {
+                    chr = new byte[33392];
+                    int n = (int)Math.Min(sz, 33392);
+                    Array.Copy(ov, st, chr, 0, n);
+                    break;
+                }
+            }
+            if (pals.Count < 6 || chr == null) Fail("The Korean dump has no title logo blocks in overlay 7.");
+            var outp = new byte[556 + 33392];
+            Array.Copy(pals[5], 0, outp, 0, 556);
+            Array.Copy(chr, 0, outp, 556, 33392);
+            return outp;
         }
 
         static byte[] Lz77Wrap(byte[] raw) { return Languages.Lz77Wrap(raw); }
@@ -238,6 +302,7 @@ namespace Sm64dsEnhanced
             int changed = Languages.ReplaceFiles(work, neu, "Korean");
             string assets = Path.Combine(work, "build", "assets");
             File.WriteAllBytes(Path.Combine(assets, "korean.bin"), ko.Bin);
+            File.WriteAllBytes(Path.Combine(assets, "ctrl.bin"), ko.Ctrl);
             File.WriteAllBytes(Path.Combine(assets, "langpack.bin"), Languages.Langpack("ko", null));
             log("    " + neu.Count + " files Korean, " + changed + " entries in the file table updated");
         }

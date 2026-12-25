@@ -19,7 +19,7 @@ import tempfile
 
 HERE = Path(__file__).resolve().parent
 CSC = Path(r'C:\Windows\Microsoft.NET\Framework64\v4.0.30319\csc.exe')
-SOURCES = ('Builder.cs', 'Extract.cs', 'Face.cs', 'Korean.cs', 'Languages.cs', 'Regions.cs', 'Settings.cs')
+SOURCES = ('Builder.cs', 'Extract.cs', 'Face.cs', 'Korean.cs', 'Chinese.cs', 'Languages.cs', 'Regions.cs', 'Settings.cs')
 
 
 def build(label, out):

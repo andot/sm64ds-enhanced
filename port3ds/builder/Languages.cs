@@ -18,13 +18,13 @@ namespace Sm64dsEnhanced
 {
     static class Languages
     {
-        public static readonly string[] Codes = { "en", "fr", "de", "it", "es", "ja", "ko", "en-us" };
+        public static readonly string[] Codes = { "en", "fr", "de", "it", "es", "ja", "ko", "en-us", "zh" };
         static readonly string[] Names = { "English", "French", "German", "Italian", "Spanish", "Japanese", "Korean",
-                                           "American English" };
+                                           "American English", "Chinese" };
         // the DS language the game runs as (1 English, 2 French, 3 German, 4 Italian, 5 Spanish)
-        static readonly int[] Slots = { 1, 2, 3, 4, 5, 1, 5, 1 };
+        static readonly int[] Slots = { 1, 2, 3, 4, 5, 1, 5, 1, 5 };
         // the second dump each takes
-        static readonly string[] Dumps = { null, null, null, null, null, "ASMJ", "ASMK", "ASME" };
+        static readonly string[] Dumps = { null, null, null, null, null, "ASMJ", "ASMK", "ASME", "ASMC" };
         // the HOME Menu title in the Japanese slot
         public const string TitleJapanese = "\u30B9\u30FC\u30D1\u30FC\u30DE\u30EA\u30AA64DS Enhanced";
 
@@ -51,7 +51,8 @@ namespace Sm64dsEnhanced
 
         public static string Region(string gameCode)
         {
-            return gameCode == "ASMJ" ? "Japanese" : gameCode == "ASMK" ? "Korean" : "American";
+            return gameCode == "ASMJ" ? "Japanese" : gameCode == "ASMK" ? "Korean" :
+                   gameCode == "ASMC" ? "Chinese" : "American";
         }
 
         // The .cia's title (and file name) for a language.
@@ -59,6 +60,7 @@ namespace Sm64dsEnhanced
         {
             if (code == null || code == "en") return Program.Title;
             if (code == "ko") return Korean.Title;
+            if (code == "zh") return Chinese.Title;
             return Program.Title + " (" + Name(code) + ")";
         }
 
@@ -202,6 +204,49 @@ namespace Sm64dsEnhanced
                                   "has been modified (a patch or a trimmed dump), the dump is faulty, or it is " +
                                   "another revision of the cartridge. Use an untouched dump of your own retail " +
                                   "cartridge, then try again.");
+        }
+
+        // The decompressed ARM9 overlay "id" of a dump (its overlay table at 0x50).
+        public static byte[] Overlay(byte[] dump, int id)
+        {
+            long fatOff = U32(dump, 0x48), ovtOff = U32(dump, 0x50), ovtSize = U32(dump, 0x54);
+            for (long e = ovtOff; e < ovtOff + ovtSize; e += 32)
+            {
+                if (U32(dump, e) != id) continue;
+                long fid = U32(dump, e + 24);
+                long s = U32(dump, fatOff + fid * 8), en = U32(dump, fatOff + fid * 8 + 4);
+                if (s > en || en > dump.Length) Fail("The dump's overlay " + id + " is damaged.");
+                var raw = new byte[en - s];
+                Array.Copy(dump, s, raw, 0, raw.Length);
+                return ((U32(dump, e + 28) >> 24) & 1) != 0 ? Sm64dsEnhanced.Extract.ExpandBlz(raw) : raw;
+            }
+            Fail("The dump has no overlay " + id + ".");
+            return null;
+        }
+
+        // build/assets/ctrl.bin: an edition's three controller-mode label lists
+        // (offset, length, sha256 in its overlay 1), for the game's language-5 table.
+        public static byte[] CtrlBin(byte[] dump, uint[] offs, int[] sizes, string[] shas, string language)
+        {
+            var ov = Overlay(dump, 1);
+            var body = new MemoryStream();
+            for (int i = 0; i < 3; i++)
+            {
+                int o = (int)offs[i];
+                if (o + sizes[i] > ov.Length || Hex(Sha(ov, o, sizes[i])) != shas[i]) throw NotThatCartridge(language);
+                body.Write(BitConverter.GetBytes((uint)sizes[i]), 0, 4);
+                body.Write(ov, o, sizes[i]);
+            }
+            var b = body.ToArray();
+            var bin = new MemoryStream();
+            var magic = Encoding.ASCII.GetBytes("SM64DS-CTRL");
+            bin.Write(magic, 0, magic.Length);
+            bin.Write(new byte[5], 0, 5);
+            bin.Write(BitConverter.GetBytes(1u), 0, 4);
+            bin.Write(BitConverter.GetBytes((uint)(0x20 + b.Length)), 0, 4);
+            bin.Write(new byte[8], 0, 8);
+            bin.Write(b, 0, b.Length);
+            return bin.ToArray();
         }
 
         static string OnDisk(string root, string p) { return Path.Combine(root, p.Replace('/', '\\')); }

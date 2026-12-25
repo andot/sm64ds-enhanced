@@ -1289,6 +1289,8 @@ namespace Sm64dsEnhanced
                         " dump...");
                     if (Language == "ko")
                         Sm64dsEnhanced.Korean.Apply(work, Sm64dsEnhanced.Korean.Extract(Second, sub), sub);
+                    else if (Language == "zh")
+                        Sm64dsEnhanced.Chinese.Apply(work, Sm64dsEnhanced.Chinese.Extract(Second, sub), sub);
                     else
                         Languages.ApplyRegion(work, Languages.ExtractRegion(from2, Language, sub), Language, sub);
                 }
@@ -1309,6 +1311,8 @@ namespace Sm64dsEnhanced
                                                "romdata.manifest" };
                 if (Language != null) names.Add("langpack.bin");
                 if (Language == "ko") names.Add("korean.bin");
+                if (Language == "zh") names.Add("chinese.bin");
+                if (Language == "ko" || Language == "zh") names.Add("ctrl.bin");
                 foreach (var name in names)
                 {
                     var from = Path.Combine(work, "build", "assets", name);
@@ -1468,8 +1472,8 @@ namespace Sm64dsEnhanced
                 if (!File.Exists(Second))
                     throw new BuildError("The second dump could not be read: " + Second + " is not there.");
                 if (Languages.OfDump(have) == null)
-                    throw new BuildError("The second dump is not the Japanese (ASMJ), Korean (ASMK) or American " +
-                                         "(ASME) Super Mario 64 DS (its game code is " +
+                    throw new BuildError("The second dump is not the Japanese (ASMJ), Korean (ASMK), Chinese (ASMC) " +
+                                         "or American (ASME) Super Mario 64 DS (its game code is " +
                                          (have.Length > 0 ? System.Text.RegularExpressions.Regex.Replace(have, "[^ -~]", ".") : "missing") +
                                          ").");
                 if (Language == null) Language = Languages.OfDump(have);

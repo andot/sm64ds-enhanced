@@ -65,6 +65,8 @@ struct KoreanData {
     u8 icons[8];               // 0x0208fe64, 7 used
     u16 digits[10];            // 0x0208fe78
     u16 msg_ids[kMsgIdPairs * 2];   // 0x0208ff54
+    u8 logo_pal[556];          // the title logo's palette (overlay 7's PALT)
+    u8 logo_chr[33392];        // the title logo's character tiles (its CHAR)
 };
 
 KoreanData *g_ko;
@@ -73,9 +75,24 @@ KoreanData *g_ko;
 
 extern "C" {
 
+extern void zh_copy_title_logo(const u8 *pal, const u8 *chr);   // chinese.cpp
+
 int game3ds_korean;   // 1: the Korean edition is running
+extern int game3ds_chinese;  // 1: the Chinese edition is running (chinese.cpp defines it)
 extern int game3ds_language_slot;       // language.cpp
 extern int game3ds_language_override;
+
+// ---- the Chinese edition's rendering functions (chinese.cpp) ----------------
+void zh_addchar(unsigned g);
+void zh_measure(int mode);
+void zh_line(void);
+void zh_choice_marks(void);
+void zh_numbers(void);
+void zh_icons(void);
+void zh_big_line(int mode);
+void zh_pause_course(u32);
+void zh_star_select(u32);
+void zh_display_text(u16);
 
 // ---- the European globals the message code keeps its state in -------------
 extern u8 data_0209d65c;   // the line's starting pixel
@@ -194,6 +211,7 @@ extern "C" void game3ds_korean_init(void)
     fclose(f);
     g_ko = d;
     game3ds_korean = 1;
+    zh_copy_title_logo(d->logo_pal, d->logo_chr);
     game3ds_language_slot = 5;   // (a Korean .cia from before langpack.bin has only korean.bin)
     data_020a0f00 = 5;
     printf("[korean] the Korean edition: %d characters, the Spanish slot's graphics\n", kCodes);
@@ -263,6 +281,7 @@ static void ko_addchar(unsigned g)
 
 extern "C" void __wrap__ZN7Message7AddCharEc(int c)
 {
+    if (game3ds_chinese) { zh_addchar((unsigned)c & 0xffff); return; }
     if (!game3ds_korean) {
         __real__ZN7Message7AddCharEc(c);
         return;
@@ -320,6 +339,7 @@ static void ko_measure(int mode)
 
 extern "C" void __wrap_func_0201b6f8(int mode)
 {
+    if (game3ds_chinese) { zh_measure(mode); return; }
     if (!game3ds_korean) {
         __real_func_0201b6f8(mode);
         return;
@@ -418,6 +438,7 @@ static void ko_line(void)
 
 extern "C" void __wrap_func_0201b7cc(void)
 {
+    if (game3ds_chinese) { zh_line(); return; }
     if (!game3ds_korean) {
         __real_func_0201b7cc();
         return;
@@ -426,13 +447,11 @@ extern "C" void __wrap_func_0201b7cc(void)
 }
 
 // ---- the big font's line: func_0201b100 (KO 0x0201b0c0) -----------------------
+// The Korean cartridge's algorithm, with the widths and the code-to-slot
+// mapping passed in so the Chinese edition draws its own big font with it.
 
-extern "C" void __wrap_func_0201b100(int mode)
+extern "C" void ko_big_line(int mode, const unsigned char *big_width, int (*big_index)(unsigned))
 {
-    if (!game3ds_korean) {
-        __real_func_0201b100(mode);
-        return;
-    }
     unsigned acc = data_0209d65c;
     const int base = func_02054d88() + 0x8000;
     const int size = 0x40;
@@ -446,14 +465,15 @@ extern "C" void __wrap_func_0201b100(int mode)
             continue;
         }
         int idx, space;
+        unsigned code = 0xFC;
         if (op == 0xfc) {
             idx = 0x51;
             space = 1;
         } else {
             space = 0;
-            const unsigned code = (unsigned)op << 8 | cursor[1];
+            code = (unsigned)op << 8 | cursor[1];
             data_0209d6f4 = cursor + 1;
-            idx = ko_big_index(code);
+            idx = big_index(code);
         }
         int r4addr;
         if (mode != 0)
@@ -469,7 +489,7 @@ extern "C" void __wrap_func_0201b100(int mode)
             const int lo = idx & 0xf, hi = idx & 0xf0;
             int r8addr = base + (((lo << 1) + (hi << 2)) << 5);
             const int sh = acc & 7;
-            const short val = space ? 8 : (short)g_ko->big_width[idx];
+            const short val = space ? 8 : (short)big_width[idx];
             const int w8 = (((int)data_0209d6b0 + 7) / 8) << 3;
             int r7addr = r8addr + 0x20;
             const int lshift = sh << 2;
@@ -494,9 +514,22 @@ extern "C" void __wrap_func_0201b100(int mode)
                 }
             }
         }
-        acc = space ? (acc + 8) & 0xff : (acc + g_ko->big_width[idx]) & 0xff;
+        acc = space ? (acc + 8) & 0xff : (acc + big_width[idx]) & 0xff;
         data_0209d6f4 = data_0209d6f4 + 1;
     }
+}
+
+extern "C" void __wrap_func_0201b100(int mode)
+{
+    if (game3ds_chinese) {
+        zh_big_line(mode);
+        return;
+    }
+    if (!game3ds_korean) {
+        __real_func_0201b100(mode);
+        return;
+    }
+    ko_big_line(mode, g_ko->big_width, ko_big_index);
 }
 
 // ---- the text's embedded functions (MSG_GEN_TEXT_FUNCS) -----------------------
@@ -504,6 +537,7 @@ extern "C" void __wrap_func_0201b100(int mode)
 // the choice marks (KO 0x0201ab0c): two spaces where the European drew one
 extern "C" void __wrap_func_0201ab6c(void)
 {
+    if (game3ds_chinese) { zh_choice_marks(); return; }
     if (!game3ds_korean) {
         __real_func_0201ab6c();
         return;
@@ -531,6 +565,7 @@ extern "C" void __wrap_func_0201ab6c(void)
 // a number (KO 0x0201ac5c): the digits' glyphs
 extern "C" void __wrap_func_0201aca4(void)
 {
+    if (game3ds_chinese) { zh_numbers(); return; }
     if (!game3ds_korean) {
         __real_func_0201aca4();
         return;
@@ -561,6 +596,7 @@ extern "C" void __wrap_func_0201aca4(void)
 // a button's icon (KO 0x0201ad68): two glyphs, two apart
 extern "C" void __wrap_func_0201adac(void)
 {
+    if (game3ds_chinese) { zh_icons(); return; }
     if (!game3ds_korean) {
         __real_func_0201adac();
         return;
@@ -643,6 +679,10 @@ static int ko_entry_text(int entry)
 // the pause screen's course and star (KO 0x0201da4c)
 extern "C" void __wrap_func_0201d850(u32 arg0)
 {
+    if (game3ds_chinese) {
+        zh_pause_course(arg0);
+        return;
+    }
     if (!game3ds_korean) {
         __real_func_0201d850(arg0);
         return;
@@ -759,6 +799,10 @@ extern "C" void __wrap_func_0201d850(u32 arg0)
 // a message across the top screen (KO 0x0201e590): no course-name case
 extern "C" void __wrap__ZN7Message11DisplayTextEt(u16 t)
 {
+    if (game3ds_chinese) {
+        zh_display_text(t);
+        return;
+    }
     if (!game3ds_korean) {
         __real__ZN7Message11DisplayTextEt(t);
         return;
@@ -791,6 +835,10 @@ extern "C" void __wrap__ZN7Message11DisplayTextEt(u16 t)
 // the star select's course name (KO 0x0201e9d0)
 extern "C" void __wrap__ZN7Message30DisplayCourseNameForStarSelectEj(u32 base)
 {
+    if (game3ds_chinese) {
+        zh_star_select(base);
+        return;
+    }
     if (!game3ds_korean) {
         __real__ZN7Message30DisplayCourseNameForStarSelectEj(base);
         return;
@@ -897,3 +945,30 @@ extern "C" void __wrap_func_ov007_020aec94(int item)
         printf("[menu] item %d\n", item);
     __real_func_ov007_020aec94(item);
 }
+
+// ---- the title menu's text (ov007 MenuText_DrawString) ----------------------
+// The European one draws its text one Latin byte at a time, from the European
+// 8x16 tile font; the Korean and the Chinese banks keep two-byte codes, which
+// it would read as two Latin glyphs each. The wrapper routes the text through
+// the shared two-byte renderer in chinese.cpp instead: it parses the codes and
+// blits them out of korean.bin's / chinese.bin's font with the same geometry
+// the message pipeline uses. The single-byte icon calls that go straight to
+// MenuText_DrawGlyph (func_ov007_020b8d48) are left to the European one.
+extern "C" void zh_ov007_menu_text(int plane, const u8 *text, int mode);
+extern "C" void ov007_menu_text_run(int plane, const u8 *text, int mode,
+                                    const u8 *font, const u8 *widths, int max_codes);
+
+extern "C" void __real_func_ov007_020b8b80(int a, u8 *s, int mode);
+extern "C" void __wrap_func_ov007_020b8b80(int a, u8 *s, int mode)
+{
+    if (game3ds_chinese) {
+        zh_ov007_menu_text(a, s, mode);
+        return;
+    }
+    if (!game3ds_korean) {
+        __real_func_ov007_020b8b80(a, s, mode);
+        return;
+    }
+    ov007_menu_text_run(a, s, mode, g_ko->font, g_ko->width, kCodes);
+}
+
