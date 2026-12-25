@@ -1,0 +1,98 @@
+From 6fef806adb90ffbb746a3cff7478624416fdc573 Mon Sep 17 00:00:00 2001
+From: andot <mabingyao@gmail.com>
+Date: Sat, 26 Dec 2026 07:22:58 +0800
+Subject: [PATCH] hal: the fader's hosted views keep the Itanium's two
+ destructor slots
+
+The host compiler is devkitARM/GCC, and its Itanium vtable keeps BOTH
+destructor slots. The matched bodies therefore dispatch FaderBrightness's
+IsAtStart at byte 0x14 and IsAtEnd at 0x18 -- the ROM's own bytes.
+
+The two hosted views were built with the MSVC fold, which drops one
+destructor slot and puts those predicates one slot early, at 0x10 and 0x14.
+IsBetweenStartAndEnd's second call and SetForwardTime's call then read byte
+0x18, off the end of the six-slot table, and jumped through whatever was
+there -- zero -- so quitting a minigame's wipe faulted into the white
+screen. Both tables are now in the Itanium order, seven slots with the two
+predicates at 0x14 and 0x18, so each body finds them where it calls them.
+---
+ port/hal/fdr_arm9_fader_seat.cpp | 46 +++++++++++++++++++++-----------
+ 1 file changed, 30 insertions(+), 16 deletions(-)
+
+diff --git a/port/hal/fdr_arm9_fader_seat.cpp b/port/hal/fdr_arm9_fader_seat.cpp
+index 0e2c28ed2b..231be0a0f1 100644
+--- a/port/hal/fdr_arm9_fader_seat.cpp
++++ b/port/hal/fdr_arm9_fader_seat.cpp
+@@ -376,11 +376,14 @@ static int fdr_view_dispatch(FdrMsvcOrderView *view, unsigned rom_byte)
+     return ((FdrPredicate)vt[rom_byte / 4])(view->real, 0);
+ }
+ 
+-/* MSVC byte 0x10 is FaderBrightness::IsAtStart; the ROM keeps it at 0x14. */
++/* The host is devkitARM/GCC. Its FaderBrightness vtable keeps BOTH destructor
++   slots (Itanium), so the matched body dispatches IsAtStart at byte 0x14 and
++   IsAtEnd at 0x18 -- the ROM's own bytes, not the one-slot-early MSVC fold.
++   The table below therefore places these two thunks at 0x14 and 0x18 to meet
++   the body where it actually calls them. */
+ static int __fastcall fdr_view_is_at_start(FdrMsvcOrderView *view, void *)
+ { return fdr_view_dispatch(view, 0x14); }
+ 
+-/* MSVC byte 0x14 is FaderBrightness::IsAtEnd; the ROM keeps it at 0x18. */
+ static int __fastcall fdr_view_is_at_end(FdrMsvcOrderView *view, void *)
+ { return fdr_view_dispatch(view, 0x18); }
+ 
+@@ -401,13 +404,19 @@ static int __fastcall fdr_view_unreached(void *, void *)
+     return 0;
+ }
+ 
+-static void *fdr_msvc_order_vt[6] = {
+-    (void *)fdr_view_unreached,       /* 0x00  dtor, folded */
+-    (void *)fdr_view_unreached,       /* 0x04  AdvanceFade */
+-    (void *)fdr_view_unreached,       /* 0x08  SetBackwardTime */
+-    (void *)fdr_view_unreached,       /* 0x0c  SetForwardTime */
+-    (void *)fdr_view_is_at_start,     /* 0x10  IsAtStart */
+-    (void *)fdr_view_is_at_end,       /* 0x14  IsAtEnd */
++/* Itanium order: the host compiler keeps both destructor slots, so the two
++   predicates sit at 0x14 and 0x18, exactly where the matched body calls them.
++   A six-slot MSVC-folded table here put IsAtEnd at 0x14 and left 0x18 past the
++   end: IsBetweenStartAndEnd's second call read a null slot and jumped to zero,
++   and SetForwardTime's lone 0x18 call did the same. */
++static void *fdr_msvc_order_vt[7] = {
++    (void *)fdr_view_unreached,       /* 0x00  D1 */
++    (void *)fdr_view_unreached,       /* 0x04  D0 */
++    (void *)fdr_view_unreached,       /* 0x08  AdvanceFade */
++    (void *)fdr_view_unreached,       /* 0x0c  SetBackwardTime */
++    (void *)fdr_view_unreached,       /* 0x10  SetForwardTime */
++    (void *)fdr_view_is_at_start,     /* 0x14  IsAtStart */
++    (void *)fdr_view_is_at_end,       /* 0x18  IsAtEnd */
+ };
+ 
+ /* THE SETTER VIEW, run hunt4 lane RECROOM1: the same one-slot skew, in the
+@@ -471,13 +480,18 @@ static int __fastcall fdr_setter_unreached(void *, void *)
+     return 0;
+ }
+ 
+-static void *fdr_setter_msvc_vt[6] = {
+-    (void *)fdr_setter_unreached,     /* 0x00  dtor, folded */
+-    (void *)fdr_setter_unreached,     /* 0x04  AdvanceFade */
+-    (void *)fdr_setter_unreached,     /* 0x08  SetBackwardTime */
+-    (void *)fdr_setter_unreached,     /* 0x0c  SetForwardTime */
+-    (void *)fdr_setter_is_at_start,   /* 0x10  IsAtStart */
+-    (void *)fdr_setter_is_at_end,     /* 0x14  IsAtEnd */
++/* Same Itanium order as fdr_msvc_order_vt above: SetBackwardTime ends in a
++   0x14 IsAtStart call and SetForwardTime in a 0x18 IsAtEnd call, so the two
++   thunks must sit at 0x14 and 0x18. The old six-slot MSVC-folded table put
++   them one slot early and ran SetForwardTime's 0x18 call off the end. */
++static void *fdr_setter_msvc_vt[7] = {
++    (void *)fdr_setter_unreached,     /* 0x00  D1 */
++    (void *)fdr_setter_unreached,     /* 0x04  D0 */
++    (void *)fdr_setter_unreached,     /* 0x08  AdvanceFade */
++    (void *)fdr_setter_unreached,     /* 0x0c  SetBackwardTime */
++    (void *)fdr_setter_unreached,     /* 0x10  SetForwardTime */
++    (void *)fdr_setter_is_at_start,   /* 0x14  IsAtStart */
++    (void *)fdr_setter_is_at_end,     /* 0x18  IsAtEnd */
+ };
+ 
+ }  /* extern "C" -- the view's internals are C++ and not ROM names */
+-- 
+2.56.1
+

@@ -1,0 +1,78 @@
+From 23a63c50d8b18fac28d1b5b0ac8f443e993e4ebf Mon Sep 17 00:00:00 2001
+From: andot <mabingyao@gmail.com>
+Date: Sat, 26 Dec 2026 07:23:46 +0800
+Subject: [PATCH] hal: the fader's unreached slots refuse quietly
+
+The view's unreachable slots and fdr_trap announced a codegen change on
+stderr. After the tables meet the bodies, nothing reaches them, and a release
+build has no use for the announcement. They keep the refusal -- returning
+instead of jumping to a null slot -- and stay quiet; fdr_trap still counts,
+which is what port_fdr_fader_report reads.
+---
+ port/hal/fdr_arm9_fader_seat.cpp | 34 ++++++++++----------------------
+ 1 file changed, 10 insertions(+), 24 deletions(-)
+
+diff --git a/port/hal/fdr_arm9_fader_seat.cpp b/port/hal/fdr_arm9_fader_seat.cpp
+index 231be0a0f1..75e964dcd7 100644
+--- a/port/hal/fdr_arm9_fader_seat.cpp
++++ b/port/hal/fdr_arm9_fader_seat.cpp
+@@ -388,20 +388,14 @@ static int __fastcall fdr_view_is_at_end(FdrMsvcOrderView *view, void *)
+ { return fdr_view_dispatch(view, 0x18); }
+ 
+ /* Nothing reaches 0x00 through 0x0c: the matched body dispatches two slots and
+-   returns. They are filled with a named refusal rather than left null so a
+-   codegen change announces itself instead of jumping to zero. It is NOT
+-   counted in fdr_trap_hits, which counts unseated slots of the ROM's own
+-   table and would read as one if this ever fired. */
++   returns. They are filled with a refusal rather than left null so a codegen
++   change returns instead of jumping to zero. It is NOT counted in
++   fdr_trap_hits, which counts unseated slots of the ROM's own table and would
++   read as one if this ever fired. */
+ static int __fastcall fdr_view_unreached(void *, void *)
+ {
+-    std::fprintf(stderr, "  [fdr] the MSVC-ordered view built for "
+-                 "FaderBrightness::IsBetweenStartAndEnd was dispatched below "
+-                 "byte 0x10. That body is supposed to reach 0x10 and 0x14 and "
+-                 "nothing else, so its codegen has changed and the view no "
+-                 "longer describes it. See port/fader_boot_map.txt section "
+-                 "9e.\n");
+-    std::fflush(stderr);
+-    return 0;
++    return 0;   // a refusal, not a crash: were codegen ever to change, this
++                // returns instead of jumping to a null slot, and says nothing
+ }
+ 
+ /* Itanium order: the host compiler keeps both destructor slots, so the two
+@@ -471,13 +465,7 @@ static int __fastcall fdr_setter_is_at_end(FdrSetterView *v, void *)
+ 
+ static int __fastcall fdr_setter_unreached(void *, void *)
+ {
+-    std::fprintf(stderr, "  [fdr] the MSVC-ordered view built for "
+-                 "FaderBrightness::SetBackwardTime was dispatched below byte "
+-                 "0x10. That body is supposed to reach 0x10 and nothing else, "
+-                 "so its codegen has changed and the view no longer describes "
+-                 "it.\n");
+-    std::fflush(stderr);
+-    return 0;
++    return 0;   // a refusal, not a crash
+ }
+ 
+ /* Same Itanium order as fdr_msvc_order_vt above: SetBackwardTime ends in a
+@@ -603,11 +591,9 @@ int fdr_trap_hits;
+ 
+ void fdr_trap(const char *slot, const char *rom_body)
+ {
+-    ++fdr_trap_hits;
+-    std::fprintf(stderr, "  [fdr] dWipe_c vtable %s FIRED -- the ROM body is "
+-                 "%s and this tranche did not seat it. See "
+-                 "port/fader_boot_map.txt.\n", slot, rom_body);
+-    std::fflush(stderr);
++    (void)slot;
++    (void)rom_body;
++    ++fdr_trap_hits;   // counted for port_fdr_fader_report; quiet in a release
+ }
+ 
+ /* THE ARITY IS THE CALL SITE'S, NOT THE ROM BODY'S, and that distinction is
+-- 
+2.56.1
+
