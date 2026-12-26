@@ -1,0 +1,599 @@
+diff --git a/port/hal/fs.cpp b/port/hal/fs.cpp
+index bf34c7a..daec581 100644
+--- a/port/hal/fs.cpp
++++ b/port/hal/fs.cpp
+@@ -296,7 +296,13 @@ unsigned int func_02018a24(unsigned int handle);
+ 
+ /* LZ77 type-0x10 decode; src points at the u32 header
+    PORT_HOST_ABI: src TU is an ARM asm hatch (VRAM-safe halfword dance),
+-   MSVC cannot assemble; the HAL carries a byte-identical C decode. */
++   MSVC cannot assemble; the HAL carries a byte-identical C decode.
++   The same decode a run at a time (it was a byte at a time, the largest
++   part of a level change's CPU on the New 3DS once its file opens were
++   gone): a flag byte of eight literals with eight to spare is one copy, a
++   back-reference that does not overlap its own output is a memcpy, and one
++   that does (disp < len: a repeated pattern) is copied forwards byte by
++   byte as before. Output byte for byte the old loop's, clipped at size. */
+ void DecompressLZ16(void *src_, void *dst_)
+ {
+     const u8 *s = (const u8 *)src_;
+@@ -306,15 +312,28 @@ void DecompressLZ16(void *src_, void *dst_)
+     s += 4;
+     while (out < size) {
+         u8 flags = *s++;
++        if (flags == 0 && size - out >= 8) {
++            memcpy(d + out, s, 8);
++            s += 8;
++            out += 8;
++            continue;
++        }
+         for (int bit = 0; bit < 8 && out < size; ++bit) {
+             if (flags & (0x80 >> bit)) {
+                 u32 len = (s[0] >> 4) + 3;
+                 u32 disp = ((s[0] & 0xF) << 8 | s[1]) + 1;
+                 s += 2;
+-                while (len-- && out < size) {
+-                    d[out] = d[out - disp];
+-                    ++out;
++                if (len > size - out)
++                    len = size - out;
++                u8 *p = d + out;
++                const u8 *q = p - disp;
++                if (disp >= len) {
++                    memcpy(p, q, len);
++                } else {
++                    for (u32 i = 0; i < len; ++i)
++                        p[i] = q[i];
+                 }
++                out += len;
+             } else {
+                 d[out++] = *s++;
+             }
+diff --git a/port/hal/fs_names.cpp b/port/hal/fs_names.cpp
+index f3971ed..6b29f89 100644
+--- a/port/hal/fs_names.cpp
++++ b/port/hal/fs_names.cpp
+@@ -481,6 +481,39 @@ const u8 *img_file(const ImgFile *f, const char *rel)
+     return buf;
+ }
+ 
++/* Files of g_stream_over bytes or more (0: none) are not kept: a read takes
++   its range from the file, held open (one at a time). port_fs_stream_files_over
++   sets it. The 3DS port's Old 3DS path: the sound archive (4.3 MB) is
++   otherwise held twice, here and as hal/sdat's own copy, and the ROM reads it
++   only at a level's load (its banks and wave archives into the sound heap). */
++u32 g_stream_over;
++FILE *g_stream_fp;
++unsigned g_stream_id = ~0u;
++
++void img_read(const ImgFile *f, const char *rel, u32 off, u8 *out, u32 n)
++{
++    if (!g_stream_over || f->stop - f->start < g_stream_over || g_img_bytes[f->id]) {
++        memcpy(out, img_file(f, rel) + off, n);
++        return;
++    }
++    if (g_stream_id != f->id) {
++        char path[520];
++        if (g_stream_fp)
++            fclose(g_stream_fp);
++        snprintf(path, sizeof path, "%s/extracted/dsd/files/%s", asset_root(), rel);
++        g_stream_fp = fopen(path, "rb");
++        g_stream_id = f->id;
++    }
++    if (!g_stream_fp || fseek(g_stream_fp, (long)off, SEEK_SET) != 0 ||
++        fread(out, 1, n, g_stream_fp) != n) {
++        fprintf(stderr, "FATAL: the game read file id %u (%s) at %#x and it is %s: "
++                "the extracted game files are incomplete; extract them again\n",
++                f->id, rel, (unsigned)off, g_stream_fp ? "shorter than the cartridge says" : "missing");
++        fflush(stderr);
++        exit(2);
++    }
++}
++
+ /* hal/fs.cpp hands each modded file here once, at the latch. */
+ void patch_emit(unsigned id, const u8 *bytes, u32 len)
+ {
+@@ -508,6 +541,8 @@ void patch_emit(unsigned id, const u8 *bytes, u32 len)
+ 
+ }  /* anonymous namespace */
+ 
++extern "C" void port_fs_stream_files_over(u32 bytes) { g_stream_over = bytes; }
++
+ extern "C" void port_fs_card_patches(void (*emit)(unsigned, const u8 *, u32));
+ 
+ namespace {
+@@ -785,7 +820,7 @@ void port_nitrofs_rom_read(u32 addr, u32 len, unsigned char *out)
+                         f->start, f->stop);
+             continue;
+         }
+-        memcpy(out + (lo - addr), img_file(f, rel) + (lo - f->start), hi - lo);
++        img_read(f, rel, lo - f->start, out + (lo - addr), hi - lo);
+     }
+ }
+ 
+diff --git a/port/ntr/backup.cpp b/port/ntr/backup.cpp
+index cbca175..c89145f 100644
+--- a/port/ntr/backup.cpp
++++ b/port/ntr/backup.cpp
+@@ -208,6 +208,9 @@ bool          g_fresh = true;      // no file existed: this is a new cartridge
+ char          g_path[1024];
+ unsigned char g_image[kSize];
+ Stats         g_stats;
++// set_deferred: write() only updates g_image; the host persists it later.
++bool          g_deferred = false;
++bool          g_dirty = false;     // g_image has writes the file lacks
+ 
+ bool trace_on()
+ {
+@@ -316,8 +319,8 @@ void open_once()
+         std::fprintf(stderr, "[backup] loaded %s\n", g_path);
+ }
+ 
+-// Persist the whole image through a per-process temp and a replacing move.
+-bool flush()
++// Persist a whole image through a per-process temp and a replacing move.
++bool write_image(const unsigned char *img)
+ {
+     // Once per process: a failing medium must not spam a play log.
+     static bool said = false;
+@@ -342,7 +345,7 @@ bool flush()
+         }
+         return false;
+     }
+-    bool ok = std::fwrite(g_image, 1, sizeof g_image, f) == (size_t)kSize;
++    bool ok = std::fwrite(img, 1, (size_t)kSize, f) == (size_t)kSize;
+     if (std::fflush(f) != 0) ok = false;
+     if (std::fclose(f) != 0) ok = false;
+     if (!ok) {
+@@ -386,6 +389,8 @@ bool flush()
+     return true;
+ }
+ 
++bool flush() { return write_image(g_image); }
++
+ // THE FILE IS THE CHIP, NOT THIS PROCESS'S COPY OF IT (run hunt2, lane
+ // SAVELOSS1). g_image is loaded once, at the first card access -- for a
+ // title boot that is the file select's read of all three files -- and
+@@ -515,7 +520,7 @@ bool read(unsigned addr, void *dst, unsigned len)
+     open_once();
+     if (!dst || !span_ok(addr, len)) return false;
+     MediumLock lock;
+-    refresh_from_disk();
++    if (!g_deferred) refresh_from_disk();
+     std::memcpy(dst, g_image + addr, len);
+     ++g_stats.reads;
+     if (trace_on())
+@@ -528,14 +533,35 @@ bool write(unsigned addr, const void *src, unsigned len)
+     open_once();
+     if (!src || !span_ok(addr, len)) return false;
+     MediumLock lock;
+-    refresh_from_disk();
++    if (!g_deferred) refresh_from_disk();
+     std::memcpy(g_image + addr, src, len);
+     ++g_stats.writes;
+     if (trace_on())
+         std::fprintf(stderr, "[backup] write %04x +%u\n", addr, len);
++    if (g_deferred) {
++        g_dirty = true;
++        return true;
++    }
+     return flush();
+ }
+ 
++void set_deferred(bool on)
++{
++    open_once();
++    if (!on && g_dirty && flush()) g_dirty = false;
++    g_deferred = on;
++}
++
++bool take_dirty(unsigned char *out)
++{
++    if (!g_dirty) return false;
++    std::memcpy(out, g_image, sizeof g_image);
++    g_dirty = false;
++    return true;
++}
++
++bool persist(const unsigned char *img) { return write_image(img); }
++
+ bool verify(unsigned addr, const void *src, unsigned len)
+ {
+     open_once();
+diff --git a/port/ntr/card.cpp b/port/ntr/card.cpp
+index bc14305..648d273 100644
+--- a/port/ntr/card.cpp
++++ b/port/ntr/card.cpp
+@@ -259,3 +259,28 @@ struct CardRegister {
+ CardRegister g_card_register;
+ 
+ }  // namespace
++
++// ONE B7h BLOCK IN ONE CALL (port3ds/game/card_fast.cpp wraps the ROM's page
++// reader, src/func_02060a64.c, with it). The driver stores ROMCTRL and then
++// polls it and reads the data port 128 times a 0x200-byte block: on the New
++// 3DS every one of those is an emulated register access, and they were the
++// CPU cost of a level change once the files themselves came from one pack.
++// This is the same block: ROMCTRL latched as the driver's store latches it,
++// the block fetched by start_block from the command bytes the driver wrote
++// (func_02060d98), its words copied to `out` (at most `max_words`, as the
++// driver's loop keeps at most 0x200), and the end state of the last data-port
++// read -- finish_block's ROMCTRL idle and the IF bit when AUXSPICNT asks.
++// The statistics count it as the polled path would. Returns the words.
++extern "C" unsigned port_card_block_direct(uint32_t romctrl, uint32_t *out, unsigned max_words)
++{
++    reg32(REG_ROMCTRL) = romctrl;
++    if (!(romctrl & ROMCTRL_BUSY)) return 0;
++    start_block(romctrl);
++    if (!g_blk.active) return 0;
++    const unsigned n = g_blk.words < max_words ? g_blk.words : max_words;
++    std::memcpy(out, g_blk.data, 4u * n);
++    g_st.words += g_blk.words;
++    g_blk.done = g_blk.words;
++    finish_block();
++    return n;
++}
+diff --git a/port/ntr/include/ntr/backup.h b/port/ntr/include/ntr/backup.h
+index e261b7c..a4c02a6 100644
+--- a/port/ntr/include/ntr/backup.h
++++ b/port/ntr/include/ntr/backup.h
+@@ -43,6 +43,21 @@ bool write(unsigned addr, const void *src, unsigned len);   // persists
+ bool verify(unsigned addr, const void *src, unsigned len);
+ 
+ // Statistics, for proofs and traces. Cheap; no I/O.
++// DEFERRED PERSISTENCE, for a host with ONE game process and a slow medium
++// (the 3DS: one save is sixteen card writes, and the per-write re-read and
++// whole-file replace below cost ~0.25 s each on its SD card, 3.8-5 s in one
++// frame). With it on, write() only updates the image in memory and marks it
++// dirty, and neither read() nor write() re-reads the file: no other process
++// can change it. The host takes the dirty image (take_dirty, on the thread
++// that runs the game, so a burst of writes is taken whole) and persists it
++// where it likes (persist: the same temp-and-replace as write(), on any
++// thread, from the caller's own copy). Turning it off persists anything
++// still dirty. The PC keeps it off: there, two windows on one save need the
++// re-read (refresh_from_disk).
++void set_deferred(bool on);
++bool take_dirty(unsigned char *out);   // out: kSize bytes; false when clean
++bool persist(const unsigned char *img);
++
+ struct Stats {
+     unsigned long long reads;
+     unsigned long long writes;
+diff --git a/port/ntr/io.cpp b/port/ntr/io.cpp
+index 803b566..8fd518d 100644
+--- a/port/ntr/io.cpp
++++ b/port/ntr/io.cpp
+@@ -9,6 +9,7 @@
+ #include "ntr/ipc.h"
+ #include "ntr/ppu_audit.h"
+ 
++#include <cmath>
+ #include <cstdio>
+ #include <cstdlib>
+ #include <cstring>
+@@ -16,6 +17,10 @@
+ #if defined(_WIN32)
+ #define WIN32_LEAN_AND_MEAN
+ #include <windows.h>
++#elif defined(SM64DS_HOST_3DS)
++/* New 3DS port: the region is heap memory aliased at the DS address with
++   svcControlMemory(MEMOP_MAP); see port3ds/src/host3ds_mem.cpp. */
++extern "C" void *host3ds_map_fixed(uintptr_t base, size_t size);
+ #else
+ #include <sys/mman.h>
+ #endif
+@@ -194,6 +199,87 @@ bool div_unit_off() {
+     return off != 0;
+ }
+ 
++/* n / d for a 32-bit d whose quotient fits in 32 bits, as C truncates it:
++   the double of n built from its two halves (32-bit conversions only: the
++   ARM11's VFP has no 64-bit integer conversion), one divide, the quotient
++   truncated, then corrected by the exact remainder until 0 <= r < |d| (n >= 0)
++   or -|d| < r <= 0 (n < 0). The double's quotient is within one of the true
++   one (|q| < 2^31 keeps its error under 2^-21), so the loops run at most
++   once; checked against exact division over 3M cases, edges included
++   (scratchpad div_check.py, 2026-10-18). Answers with rem = INT64_MIN when
++   the quotient may not fit (the caller divides the slow way). */
++static int64_t div64_by_32_vfp(int64_t n, int64_t d, int64_t &rem) {
++    const double dn = static_cast<double>(static_cast<int32_t>(n >> 32)) * 4294967296.0 +
++                      static_cast<double>(static_cast<uint32_t>(n));
++    const double dq = dn / static_cast<double>(static_cast<int32_t>(d));
++    if (!(dq > -2147483000.0 && dq < 2147483000.0)) {
++        rem = INT64_MIN;
++        return 0;
++    }
++    int64_t q = static_cast<int32_t>(dq);
++    int64_t r = n - q * d;
++    const int64_t ad = d < 0 ? -d : d, s = d < 0 ? -1 : 1;
++    if (n >= 0) {
++        while (r < 0) { q -= s; r += ad; }
++        while (r >= ad) { q += s; r -= ad; }
++    } else {
++        while (r > 0) { q += s; r -= ad; }
++        while (r <= -ad) { q -= s; r += ad; }
++    }
++    rem = r;
++    return q;
++}
++
++/* n / d for a 32-bit d and ANY quotient (past div64_by_32_vfp's 31 bits), as C
++   truncates it: on the magnitudes, the high word by a 32-bit divide, then the
++   remainder and the low word (under |d| * 2^32, so a quotient under 2^32 that
++   the double has to within 2^-21) by the VFP's divide, corrected by the exact
++   remainder; the signs put back last. The unit runs on every operand store,
++   so most of the 64-bit library divides it did were of a new numerator by the
++   last denominator (a quotient past 32 bits), before the new one landed. */
++static int64_t div64_by_32_long(int64_t n, int64_t d, int64_t &rem) {
++    const uint64_t un = n < 0 ? 0 - static_cast<uint64_t>(n) : static_cast<uint64_t>(n);
++    const uint32_t ud = d < 0 ? 0u - static_cast<uint32_t>(d) : static_cast<uint32_t>(d);
++    const uint32_t hi = static_cast<uint32_t>(un >> 32), lo = static_cast<uint32_t>(un);
++    const uint32_t qh = hi / ud, r = hi - qh * ud;
++    const uint64_t low = static_cast<uint64_t>(r) << 32 | lo;   // < ud * 2^32
++    const double est = (static_cast<double>(r) * 4294967296.0 + static_cast<double>(lo)) /
++                       static_cast<double>(ud);
++    uint32_t ql = est >= 4294967295.0 ? 0xFFFFFFFFu : static_cast<uint32_t>(est);
++    int64_t rr = static_cast<int64_t>(low - static_cast<uint64_t>(ql) * ud);
++    while (rr < 0) { --ql; rr += ud; }
++    while (rr >= static_cast<int64_t>(ud)) { ++ql; rr -= ud; }
++    const uint64_t uq = static_cast<uint64_t>(qh) << 32 | ql;
++    rem = n < 0 ? -rr : rr;
++    return (n < 0) != (d < 0) ? static_cast<int64_t>(0 - uq) : static_cast<int64_t>(uq);
++}
++
++/* The same for any n and d a double holds exactly (under 2^53 each way): the
++   title's skinned faces divide 64 by 64 (or 64 by 32 past a 32-bit quotient),
++   ~3% of an Azahar title frame through __udivmoddi4. rem = INT64_MIN: not
++   taken. The quotient is the double's, truncated, then corrected until the
++   remainder is C's (|r| < |d|, the sign of n), so it is exact. */
++static int64_t div64_vfp(int64_t n, int64_t d, int64_t &rem) {
++    constexpr int64_t kExact = int64_t(1) << 53;
++    if (n <= -kExact || n >= kExact || d <= -kExact || d >= kExact) {
++        rem = INT64_MIN;
++        return 0;
++    }
++    const double dq = static_cast<double>(n) / static_cast<double>(d);
++    int64_t q = static_cast<int64_t>(dq);   // |n / d| < 2^53: in range
++    int64_t r = n - q * d;
++    const int64_t ad = d < 0 ? -d : d, s = d < 0 ? -1 : 1;
++    if (n >= 0) {
++        while (r < 0) { q -= s; r += ad; }
++        while (r >= ad) { q += s; r -= ad; }
++    } else {
++        while (r > 0) { q += s; r -= ad; }
++        while (r <= -ad) { q -= s; r += ad; }
++    }
++    rem = r;
++    return q;
++}
++
+ void run_divide() {
+     if (div_unit_off()) return;
+     const uint16_t mode = static_cast<uint16_t>(raw_read(DIVCNT, 2)) & 3;
+@@ -215,27 +301,46 @@ void run_divide() {
+         rem = n;
+         quot = (n < 0) ? 1 : -1;
+         if (mode == 0) quot = (n < 0) ? 1 : -1;
++    } else if (n == static_cast<int32_t>(n) && d == static_cast<int32_t>(d) &&
++               !(n == INT32_MIN && d == -1)) {
++        /* Both fit in 32 bits (every 32/32 divide and most of the rest): a
++           32-bit divide, one of them. On a host without a divide instruction
++           (the 3DS's ARM11) the two 64-bit library divides this did were ~9%
++           of a Bob-omb Battlefield frame, and this runs on every write to the
++           unit's operands. Same quotient and remainder (C truncates both). */
++        const int32_t q32 = static_cast<int32_t>(n) / static_cast<int32_t>(d);
++        quot = q32;
++        rem = static_cast<int32_t>(n) - q32 * static_cast<int32_t>(d);
++    } else if (d == static_cast<int32_t>(d) && (quot = div64_by_32_vfp(n, d, rem), rem != INT64_MIN)) {
++        /* 64 / 32 (the game's fixed-point (a << 12) / b) through the VFP's
++           double divide and an exact remainder correction: the same quotient
++           and remainder as below, without a 64-bit library divide (~10% of
++           an Azahar file-select frame through __udivmoddi4). */
++    } else if (d == static_cast<int32_t>(d) && !(n == INT64_MIN && d == -1)) {
++        quot = div64_by_32_long(n, d, rem);
++    } else if (!(n == INT64_MIN && d == -1) && (quot = div64_vfp(n, d, rem), rem != INT64_MIN)) {
+     } else {
+         quot = n / d;
+-        rem = n % d;
++        rem = n - quot * d;
+     }
+     raw_write(DIV_RESULT, static_cast<uint64_t>(quot), 8);
+     raw_write(DIV_REM, static_cast<uint64_t>(rem), 8);
+ }
+ 
+ uint32_t isqrt64(uint64_t v) {
+-    // Integer floor(sqrt(v)) by restoring bit-by-bit; matches the DS unit's result.
+-    uint64_t rem = 0, root = 0;
+-    for (int i = 0; i < 32; ++i) {
+-        root <<= 1;
+-        rem = (rem << 2) | (v >> 62);
+-        v <<= 2;
+-        if (rem > root) {
+-            rem -= root | 1;
+-            root += 2;
+-        }
+-    }
+-    return static_cast<uint32_t>(root >> 1);
++    // Integer floor(sqrt(v)), the DS unit's result. The double's square root
++    // is within a unit or two of it (53 bits of a 64-bit argument), and the
++    // two loops make it exact: r*r <= v < (r+1)*(r+1), with r kept at or under
++    // 0xFFFFFFFF so neither square overflows. It replaced a 32-step restoring
++    // loop in 64-bit arithmetic, a few hundred cycles a call on the 3DS's
++    // ARM11 (the game normalises its vectors through this unit: ~4% of a
++    // Bob-omb Battlefield frame in a profile).
++    if (v == 0) return 0;
++    uint64_t r = static_cast<uint64_t>(std::sqrt(static_cast<double>(v)));
++    if (r > 0xFFFFFFFFull) r = 0xFFFFFFFFull;
++    while (r * r > v) --r;
++    while (r < 0xFFFFFFFFull && (r + 1) * (r + 1) <= v) ++r;
++    return static_cast<uint32_t>(r);
+ }
+ 
+ unsigned long g_sqrt_runs;
+@@ -347,7 +452,19 @@ const RegionDef kRegions[] = {
+     {MAIN_BASE,   MAIN_SIZE,   "main memory",             false},
+     {IO_BASE,     IO_SIZE,     "hardware registers",      true },
+     {PLTT_BASE,   PLTT_SIZE,   "palette memory",          true },
++#if defined(SM64DS_HOST_3DS)
++    // The DS's own video windows only, each held to its 512 KB step (the
++    // LCDC window, the texture and palette slots ntr/hdtex.cpp wraps in, to
++    // 1 MB): 3 MB of the range's 9, which an Old 3DS's 64 MB cannot spare.
++    // Nothing writes the rest (a page census over the title and levels).
++    {VRAM_BASE,              0x80000,  "video memory (engine A BG)",  true },
++    {VRAM_BASE + 0x200000u,  0x80000,  "video memory (engine B BG)",  true },
++    {VRAM_BASE + 0x400000u,  0x80000,  "video memory (engine A OBJ)", true },
++    {VRAM_BASE + 0x600000u,  0x80000,  "video memory (engine B OBJ)", true },
++    {VRAM_BASE + 0x800000u,  0x100000, "video memory (LCDC)",         true },
++#else
+     {VRAM_BASE,   VRAM_SIZE,   "video memory",            true },
++#endif
+     {OAM_BASE,    OAM_SIZE,    "sprite memory",           true },
+     {SHARED_BASE, SHARED_SIZE, "the shared system block", true },
+ };
+@@ -388,6 +505,8 @@ void *map_fixed(uintptr_t base, size_t size) {
+                            MEM_RESERVE | MEM_COMMIT |
+                                (watch_writes(base) ? MEM_WRITE_WATCH : 0),
+                            PAGE_READWRITE);
++#elif defined(SM64DS_HOST_3DS)
++    void *p = host3ds_map_fixed(base, size);
+ #else
+     void *p = mmap(reinterpret_cast<void *>(base), size, PROT_READ | PROT_WRITE,
+                    MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
+@@ -1006,14 +1125,16 @@ const char *io_reserve_player_text() {
+     if (!lost_name) return "";
+ 
+     // The clearest single fact we have: what was actually sitting there.
+-    char namebuf[MAX_PATH];
+     const char *who = nullptr;
++#if defined(_WIN32)
++    char namebuf[MAX_PATH];
+     for (unsigned k = 0; k < g_occ_n; ++k) {
+         if (g_occ[k].region_base == lost_base) {
+             who = occupant_name(g_occ[k], namebuf, sizeof namebuf);
+             break;
+         }
+     }
++#endif
+ 
+     int n = std::snprintf(g_player, sizeof g_player,
+         "The game needs one fixed range of memory addresses and could not get "
+diff --git a/port/ntr/rt.cpp b/port/ntr/rt.cpp
+index 4c60821..ac235fa 100644
+--- a/port/ntr/rt.cpp
++++ b/port/ntr/rt.cpp
+@@ -15,6 +15,15 @@ extern "C" void *_ZN3IRQ13GetIRQHandlerEj(unsigned mask);
+ #include <windows.h>
+ #endif
+ 
++/* The fiber backend: Win32 fibers, or on the New 3DS port the same API from
++   port3ds/compat (a cooperative ARM context switch behind <windows.h>). */
++#if defined(_WIN32) || defined(SM64DS_HOST_3DS)
++#define NTR_HAS_FIBERS 1
++#if defined(SM64DS_HOST_3DS)
++#include <windows.h>
++#endif
++#endif
++
+ namespace ntr {
+ namespace {
+ 
+@@ -48,7 +57,7 @@ struct Runtime {
+ 
+ Runtime g;
+ 
+-#if defined(_WIN32)
++#if defined(NTR_HAS_FIBERS)
+ void CALLBACK game_trampoline(void *) {
+     g.entry();
+     g.game_done = true;
+@@ -173,12 +182,16 @@ void run_scanlines() {
+     const bool off = hblank_off();
+     bool rows_written = false;
+     win_rows_take(0);
++    // Re-asked after every delivery: a handler may disarm itself mid-frame,
++    // and the ROM's own func_0202fb30 is exactly that. Only a handler runs
++    // inside this loop, so a frame that starts disarmed stays so (the five
++    // gates were asked on all 263 lines: ~a fifth of the boot scene's frame
++    // in Azahar, Old 3DS mode).
++    bool armed = !off && rt_hblank_armed();
+     for (uint16_t line = 0; line < 263; ++line) {
+         reg16(REG_VCOUNT) = line;
+         if (off) continue;
+-        // Re-asked every line: a handler may disarm itself mid-frame, and the
+-        // ROM's own func_0202fb30 is exactly that.
+-        if (rt_hblank_armed()) {
++        if (armed) {
+             if (!g_hb_announced) {
+                 g_hb_announced = true;
+                 std::fprintf(stderr, "[irq2] HBlank edge live: handler %p, "
+@@ -189,6 +202,7 @@ void run_scanlines() {
+             }
+             hblank_line();
+             if (line < 191) rows_written = true;
++            armed = rt_hblank_armed();
+         } else if (hblank_trace()) {
+             const unsigned g = rt_hblank_gates();
+             if (g != g_hb_gates_said && (g & HBLANK_GATE_HANDLER)) {
+@@ -212,7 +226,7 @@ void run_scanlines() {
+ }  // namespace
+ 
+ void rt_vblank_wait() {
+-#if defined(_WIN32)
++#if defined(NTR_HAS_FIBERS)
+     if (!g.game_fiber) return;   // not running under rt_run; nothing to yield to
+     reg32(REG_IF) |= IRQ_VBLANK;
+     SwitchToFiber(g.host_fiber);
+@@ -478,7 +492,7 @@ void rt_irq_boot_state() {
+ }
+ 
+ uint64_t rt_run(void (*game)(), FrameHook hook, uint64_t max_frames) {
+-#if !defined(_WIN32)
++#if !defined(NTR_HAS_FIBERS)
+     (void)game; (void)hook; (void)max_frames;
+     std::fprintf(stderr, "rt_run: fiber backend is Windows-only so far\n");
+     return 0;
+diff --git a/port/ntr/runtime.cpp b/port/ntr/runtime.cpp
+index 872e4ba..4232ede 100644
+--- a/port/ntr/runtime.cpp
++++ b/port/ntr/runtime.cpp
+@@ -109,7 +109,7 @@ void copy_words(const uint32_t *src, uint32_t *dst, int n) {
+     if (reinterpret_cast<uintptr_t>(dst) == GXFIFO) {
+         /* run interp1: the display list's own address keys its draw group */
+         ntr::gx_dma_source(static_cast<uint32_t>(reinterpret_cast<uintptr_t>(src)));
+-        for (int i = 0; i < n; ++i) ntr::gx_write_fifo(src[i]);
++        ntr::gx_write_fifo_n(src, n);
+         ntr::gx_dma_source(0);
+     } else {
+         for (int i = 0; i < n; ++i) dst[i] = src[i];
+@@ -133,7 +133,7 @@ extern "C" void Copy36Bytes(int *src, int *dst) {
+ // PORT_HOST_ABI: ARM asm primitive AND the GXFIFO-address seam (0x04000400).
+ extern "C" void Copy48BytesFixed(int *src, int *dst) {
+     if (reinterpret_cast<uintptr_t>(dst) == 0x04000400u) {
+-        for (int i = 0; i < 12; ++i) ntr::gx_write_fifo(static_cast<uint32_t>(src[i]));
++        ntr::gx_write_fifo_n(reinterpret_cast<const uint32_t *>(src), 12);
+     } else {
+         for (int i = 0; i < 12; ++i) dst[i] = src[i];
+     }
+@@ -196,12 +196,22 @@ DSSTATE_END
+  * data_020a60f4 IS data_020a60c4 + 0x30 again. port_irqcb_band_ok() reads the
+  * layout back and the timer model refuses to run on a band that came apart. */
+ struct PortIrqCbEnt { unsigned handler, active, arg; };
++#if defined(SM64DS_HOST_3DS)
++/* GCC has no grouped sections. The band is one 8-entry array instead, and
++   data_020a60f4 is an assembler alias 0x30 bytes into it, so the adjacency
++   holds by construction rather than by section ordering. */
++PortIrqCbEnt data_020a60c4[8] = {};          /* DMA 0..3, then timer 0..3   */
++extern PortIrqCbEnt data_020a60f4[4];
++__asm__(".global data_020a60f4\n"
++        ".set data_020a60f4, data_020a60c4 + 0x30\n");
++#else
+ __pragma(section(".dsstate$irqcb00", read, write))
+ __pragma(section(".dsstate$irqcb01", read, write))
+ __declspec(allocate(".dsstate$irqcb00")) __declspec(align(4))
+ PortIrqCbEnt data_020a60c4[4] = {};          /* DMA 0..3 callbacks          */
+ __declspec(allocate(".dsstate$irqcb01")) __declspec(align(4))
+ PortIrqCbEnt data_020a60f4[4] = {};          /* timer 0..3 callbacks        */
++#endif
+ }
+ 
+ extern "C" int port_irqcb_band_ok(void)

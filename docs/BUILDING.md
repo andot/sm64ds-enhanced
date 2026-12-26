@@ -22,7 +22,7 @@ git clone https://github.com/ethanseagull/sm64ds-enhanced.git
 cd sm64ds-enhanced
 git clone https://github.com/tangosdev/sm64ds-decomp.git sm64ds-decomp
 git -C sm64ds-decomp worktree add -b 3ds/step5 ../port-0.9.1 bf42a2418d4396bdd8bb2d61a2cff6cf85c2b743
-git -C port-0.9.1 am ../port3ds/upstream-patches/*.patch
+git -C port-0.9.1 am ../port3ds/upstream-patches/0.9.1/*.patch
 ```
 
 ## 2. Your game data

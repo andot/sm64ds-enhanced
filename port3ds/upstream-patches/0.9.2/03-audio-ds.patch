@@ -1,0 +1,59 @@
+diff --git a/port/hal/host_settings.cpp b/port/hal/host_settings.cpp
+index ef2c2f4..d02debf 100644
+--- a/port/hal/host_settings.cpp
++++ b/port/hal/host_settings.cpp
+@@ -696,7 +696,7 @@ int g_gap_on;                        /* default 1 */
+    re-validates it and reads anything it does not know as ambient, so the two
+    spellings cannot disagree about an unknown value. */
+ int g_gap_fill;                      /* default 1, ambient */
+-int g_audio_quality = 1;             /* AudioQuality: 1 "hq" (default), 0 "ds"; lane AUDIOHQ1 */
++int g_audio_quality = 0;             /* AudioQuality: always "ds" (0) on 3DS. The 48 kHz Hermite mix is too heavy for the mix thread here and stutters, and the whole 0.9.2 audio path runs heavier than 0.9.1's, so "hq" is not offered. lane AUDIOHQ1 */
+ unsigned g_gap_color;                /* default 0xFF000000, black */
+ int g_gap_peek;                      /* default 0 */
+ 
+@@ -1455,7 +1455,7 @@ void load_once(void)
+     g_cc_pad_taken = 0;
+     g_gap_on = 1;
+     g_gap_fill = 1;
+-    g_audio_quality = 1;
++    g_audio_quality = 0;   /* 3DS is always "ds" (see g_audio_quality above) */
+     g_gap_color = 0xFF000000u;
+     g_gap_peek = 0;
+     g_gapless_minigames = 0;
+diff --git a/port/hal/sdat/sdat.cpp b/port/hal/sdat/sdat.cpp
+index a6efb7e..bdd7173 100644
+--- a/port/hal/sdat/sdat.cpp
++++ b/port/hal/sdat/sdat.cpp
+@@ -1338,3 +1338,22 @@ int sdat_init(void)
+             rd32(g_sdat.info + rd32(g_sdat.info + 8 + SDAT_REC_GROUP * 4)));
+     return 1;
+ }
++
++// 0.9.2 host shim: the 3DS host's periodic audio stat print asks for the wave
++// decode counters. This port decodes whole waves (no incremental lazy path), so
++// there is nothing to count; the host's log just shows zeros.
++void sd_waves_stats(unsigned long *decodes, unsigned long *samples, int take)
++{
++    if (decodes) *decodes = 0;
++    if (samples) *samples = 0;
++    (void)take;
++}
++
++// 0.9.2 host shim: patch 0058's sd_waves_trim (free the decoded waves no active
++// channel reads at a scene change) has no counterpart in the 0.9.2 audio tree,
++// which decodes whole waves up front. Nothing is trimmed, so report zero KB; the
++// caller only prints it on Old 3DS.
++unsigned long sd_waves_trim(void)
++{
++    return 0;
++}
+diff --git a/port/hal/sdat/sdat.h b/port/hal/sdat/sdat.h
+index 1bf796c..fd8b9ac 100644
+--- a/port/hal/sdat/sdat.h
++++ b/port/hal/sdat/sdat.h
+@@ -337,4 +337,5 @@ void sd_vtrace_arm9_census(const char *when);
+ // outlives its voice, and only this line shows a handle leak.
+ void sd_vtrace_loop_census(const char *when);
+ 
++void sd_waves_stats(unsigned long *decodes, unsigned long *samples, int take);
+ #endif

@@ -1,0 +1,2939 @@
+diff --git a/port/hal/gpu_raster.cpp b/port/hal/gpu_raster.cpp
+index ee32ef1..6dab97b 100644
+--- a/port/hal/gpu_raster.cpp
++++ b/port/hal/gpu_raster.cpp
+@@ -3387,6 +3387,8 @@ int card_ret_readback(const ntr::GxGpuFrame *f)
+ int card_settle(const ntr::GxGpuFrame *f)
+ {
+     if (f->settle == 3) return card_ret_readback(f);
++    if (f->from_record) return 0;   /* draws triangles only: ask again with them */
++    if (f->defer) return 0;         /* captures as it settles, never later */
+     if (!g_cp_held || !f->fb) return 0;
+     /* TWODGPU1: this tick's 2D is in the overlay target, not in the framebuffer */
+     if (g_tw_live && (const uint32_t *)f->fb == g_tw_fb)
+diff --git a/port/ntr/gx.cpp b/port/ntr/gx.cpp
+index 7f399f0..fb6f506 100644
+--- a/port/ntr/gx.cpp
++++ b/port/ntr/gx.cpp
+@@ -25,6 +25,7 @@
+ #include <mutex>
+ #include <thread>
+ #include <type_traits>
++#include <unordered_map>
+ #include <utility>
+ #include <vector>
+ 
+@@ -49,13 +50,20 @@ struct Mat {
+ };
+ 
+ Mat mul(const Mat &a, const Mat &b) {
+-    Mat r{};
+-    for (int i = 0; i < 4; ++i)
+-        for (int j = 0; j < 4; ++j) {
+-            float s = 0;
+-            for (int k = 0; k < 4; ++k) s += a.m[i * 4 + k] * b.m[k * 4 + j];
+-            r.m[i * 4 + j] = s;
+-        }
++    /* Unrolled, each entry summed in the loop's order -- ((((0 + a0 b0) +
++       a1 b4) + a2 b8) + a3 b12), the 0 + kept for its signed zero -- so every
++       float is what `for k: s += a[i][k] * b[k][j]` made (the matrix commands
++       run this per MTX_MULT, twice in POSVEC mode: ~12% of a file-select
++       frame on Azahar as a loop with a zeroed result). */
++    Mat r;
++    for (int i = 0; i < 4; ++i) {
++        const float a0 = a.m[i * 4], a1 = a.m[i * 4 + 1], a2 = a.m[i * 4 + 2], a3 = a.m[i * 4 + 3];
++        float *o = r.m + i * 4;
++        o[0] = (((0.0f + a0 * b.m[0]) + a1 * b.m[4]) + a2 * b.m[8]) + a3 * b.m[12];
++        o[1] = (((0.0f + a0 * b.m[1]) + a1 * b.m[5]) + a2 * b.m[9]) + a3 * b.m[13];
++        o[2] = (((0.0f + a0 * b.m[2]) + a1 * b.m[6]) + a2 * b.m[10]) + a3 * b.m[14];
++        o[3] = (((0.0f + a0 * b.m[3]) + a1 * b.m[7]) + a2 * b.m[11]) + a3 * b.m[15];
++    }
+     return r;
+ }
+ 
+@@ -348,6 +356,7 @@ void mat_note_normal(uint32_t attr) {
+     ++g_matlog_normals_other;
+ }
+ extern uint32_t g_teximage;   // defined with the texture cache below
++extern int g_lm_dry;          // gx_frame_dry, defined with the list memo below
+ 
+ /* SM64DS_FRAME_MS=1: every 30 frames, the raster's own cost on stderr --
+    average time inside gx_render, average wall interval between consecutive
+@@ -587,6 +596,47 @@ bool menu_wide() {
+     return g.mw_on != 0;
+ }
+ 
++/* THE PER-VERTEX QUESTIONS, ANSWERED ONCE A FRAME (the 3DS port, where this
++   front end is most of a frame's CPU). Each is the same expression it was,
++   evaluated once at the first use after gx_reset instead of at every vertex
++   or triangle: the Hor+ factor below (two out-of-line calls and a divide),
++   the smoother's level (an out-of-line call in smooth.cpp, read three times
++   a vertex), and the smoother's in/out triangle counters, which are summed
++   here and handed to smooth_count once a frame (gx_reset). None of them
++   changes inside a frame. */
++float g_widen;
++bool g_widen_ok;
++inline float hor_widen() {
++    if (!g_widen_ok) {
++        g_widen = (4.0f / 3.0f) * ((float)present_h() / (float)present_w());
++        g_widen_ok = true;
++    }
++    return g_widen;
++}
++int g_smooth_lvl = -1;
++inline int smooth_lvl() {
++    if (g_smooth_lvl < 0) g_smooth_lvl = smooth_level();
++    return g_smooth_lvl;
++}
++uint64_t g_smooth_in, g_smooth_out;
++void per_frame_answers_reset() {
++    if (g_smooth_in) smooth_count(SMOOTH_COUNT_IN, g_smooth_in);
++    if (g_smooth_out) smooth_count(SMOOTH_COUNT_OUT, g_smooth_out);
++    g_smooth_in = g_smooth_out = 0;
++    g_widen_ok = false;
++    g_smooth_lvl = -1;
++}
++
++/* WHAT A GPU-SIDE TRANSFORM WOULD RECORD, COUNTED (the 3DS port's step 5,
++   port3ds 3ds-port-plan.md "STEP 5"): per frame, the vertices, the triangles,
++   the state runs (a triangle after a POLYGON_ATTR, TEXIMAGE_PARAM, PLTT_BASE
++   or bind) and the matrix ids (a vertex after the current position or
++   projection matrix or the viewport changed). Only counted; gx_step5_counts
++   hands them out. */
++enum { S5_VERTS, S5_TRIS, S5_RUNS, S5_MTX, S5_N };
++unsigned g_s5_frame[S5_N], g_s5_sum[S5_N], g_s5_max[S5_N], g_s5_frames;
++bool g_s5_mtx_dirty = true, g_s5_state_dirty = true;
++
+ /* VIEW SPACE -> CLIP SPACE, factored out of project() and out of nothing
+    else. The model smoother (ntr/smooth.h) projects the vertices it invents
+    through THIS function rather than through a copy of these six lines, so a
+@@ -615,11 +665,8 @@ Vec4 view_to_clip(const Vec4 &view) {
+         }
+         return c;
+     }
+-    if (g.proj.m[3] != 0.0f || g.proj.m[7] != 0.0f || g.proj.m[11] != 0.0f) {
+-        const float widen =
+-            (4.0f / 3.0f) * ((float)present_h() / (float)present_w());
+-        c.x *= widen;
+-    }
++    if (g.proj.m[3] != 0.0f || g.proj.m[7] != 0.0f || g.proj.m[11] != 0.0f)
++        c.x *= hor_widen();
+     return c;
+ }
+ 
+@@ -652,7 +699,7 @@ GxVertex project(int16_t x, int16_t y, int16_t z) {
+        The multiply itself now lives in view_to_clip() just above, because the
+        smoother has to apply the same one to the vertices it invents. */
+ 
+-    if (stargeo_on()) {
++    if (g_stargeo.on && stargeo_on()) {
+         StarGeo &G = g_stargeo;
+         const float mx = x * FX12, my = y * FX12, mz = z * FX12;
+         if (!G.n) {
+@@ -850,6 +897,7 @@ static inline void fill_tri_state(GxTriangle &t) {
+     t.mode = static_cast<uint8_t>((g.poly_attr >> 4) & 3);
+     t.polyid = static_cast<uint8_t>((g.poly_attr >> 24) & 63);
+     t.depth_eq = static_cast<uint8_t>((g.poly_attr >> 14) & 1);
++    t.fog = static_cast<uint8_t>((g.poly_attr >> 15) & 1);
+     t.wrap = g.tex_wrap;
+     /* TEXIMAGE_PARAM bits 26-28 are the format; 1 (A3I5) and 6 (A5I3)
+        are the two translucent-texture formats. Attr alpha 0 is wire and
+@@ -869,16 +917,45 @@ void push_screen_tri(const GxVertex &a, const GxVertex &b, const GxVertex &c) {
+     if (g.proj.m[3] == 0.0f && g.proj.m[7] == 0.0f && g.proj.m[11] == 0.0f)
+         g_frame_ortho = true;
+     /* value-initialised: smoke_gx memcmps whole GxTriangles between the two
+-       submit paths, so the padding has to be deterministic */
+-    GxTriangle t{};
++       submit paths, so the padding has to be deterministic. Built in place
++       (emplace_back() value-initialises too): a stack copy pushed back was a
++       second 200-byte copy of every triangle. */
++    g.tris.emplace_back();
++    GxTriangle &t = g.tris.back();
+     t.v[0] = a; t.v[1] = b; t.v[2] = c;
+     fill_tri_state(t);
+-    g.tris.push_back(t);
+     /* MDL: what actually reached the polygon list. Paired with
+        SMOOTH_COUNT_IN in emit_tri, this is the submitted-versus-emitted row
+        of the measurement table, and the two move together on every triangle
+-       the smoother declined. */
+-    smooth_count(SMOOTH_COUNT_OUT, 1);
++       the smoother declined. (Summed, see per_frame_answers_reset.) */
++    ++g_smooth_out;
++}
++
++/* clip space -> screen space in place: to_screen's own arithmetic on x, y
++   and z, the rest of the vertex as it is. */
++inline void to_screen_in_place(GxVertex &o) {
++    const float iw = (std::fabs(o.w) > 1e-6f) ? 1.0f / o.w : 0.0f;
++    o.x = (o.x * iw + 1.0f) * 0.5f * g.vp_w + g.vp_x;
++    o.y = (1.0f - (o.y * iw + 1.0f) * 0.5f) * g.vp_h + g.vp_y;
++    o.z = (o.z * iw + 1.0f) * 0.5f;
++}
++
++/* THE UNCLIPPED TRIANGLE, built where it lands: what emit_tri_near does when
++   no vertex is behind the near plane (to_screen on each vertex, then
++   push_screen_tri), without the four intermediate copies of every vertex
++   that path makes. `persp` is emit_tri_near's own, the negation of
++   push_screen_tri's ortho test. */
++void push_unclipped_tri(const GxVertex &a, const GxVertex &b, const GxVertex &c,
++                        bool persp) {
++    if (!persp) g_frame_ortho = true;
++    g.tris.emplace_back();
++    GxTriangle &t = g.tris.back();
++    t.v[0] = a; t.v[1] = b; t.v[2] = c;
++    to_screen_in_place(t.v[0]);
++    to_screen_in_place(t.v[1]);
++    to_screen_in_place(t.v[2]);
++    fill_tri_state(t);
++    ++g_smooth_out;
+ }
+ 
+ // Does the active projection put a near plane in front of the camera? It
+@@ -915,6 +992,11 @@ void emit_tri_near(const GxVertex &a, const GxVertex &b, const GxVertex &c) {
+     // divide is the ordinary one.
+     const bool persp = g.proj.m[3] != 0.0f || g.proj.m[7] != 0.0f ||
+                        g.proj.m[11] != 0.0f;
++    if (near_dist(a, persp) >= 0.0f && near_dist(b, persp) >= 0.0f &&
++        near_dist(c, persp) >= 0.0f) {
++        push_unclipped_tri(a, b, c, persp);   // every vertex in front: no clip
++        return;
++    }
+     GxVertex in[3] = {a, b, c};
+     GxVertex outp[4];
+     int n = 0;
+@@ -1712,13 +1794,300 @@ int smooth_try(const GxVertex &a, const GxVertex &b, const GxVertex &c,
+     return 1;
+ }
+ 
++/* THE FRAME AS A GPU-SIDE TRANSFORM WOULD TAKE IT (the 3DS port's step 5,
++   port3ds 3ds-port-plan.md "STEP 5"). With SM64DS_GXREC=1, beside the polygon
++   list, gx.cpp records what a card that transforms vertices itself needs:
++     - each vertex as the display list gave it (model x, y, z), with the
++       colour and texel coordinates latched for it and the id of the matrices
++       it rode (a new id at the first vertex after the position or projection
++       matrix, the viewport or the menu-sprite bracket changed);
++     - each triangle as three indices into those vertices, taken from
++       push_vertex's own assembly (the strip rows emit_tri is handed);
++     - each run of triangles under one state: what fill_tri_state reads;
++     - for each id, what project() and the emit path read: the position and
++       projection matrices, the viewport, the menu-sprite bracket.
++   rec_materialise turns the record back into triangles through project()
++   and emit_tri themselves, and gx_render compares the two (rec_check): equal
++   but for the normals, which the record does not carry (they are the
++   smoother's, and a frame with the smoother on is not recorded). This is
++   step 5.1: the record proved whole before a card draws from it. */
++using RecVtx = GxRecVertex;   // model x, y, z; matrix id; colour; texels after texgen
++struct RecMtx {
++    Mat pos, proj;
++    int vp[4];             // g.vp_x, vp_y, vp_w, vp_h
++    int sprite;            // g_menu_sprite
++    uint32_t src;          // the display list streaming when it was made (0: by hand)
++    uint32_t shape;        // Rec::shape then
++    /* gx_record_id_stats: its vertices' raw x, y, z hashed (FNV-1a over the
++       16-bit words, in vertex order) and summed, their count and the first
++       one -- what interp3ds would otherwise walk the whole record for */
++    uint32_t vhash, nv, first;
++    float cs[3];
++    uint32_t persp;        // proj is a perspective one (each vertex's id bit 15)
++    /* made by rec_new_id, which sets every field: not zeroed first (a
++       skinned model makes ~500 a frame, 184 bytes each); a word for persp,
++       so no padding is left unset (mode 2 compares them as bytes) */
++    RecMtx() {}
++};
++struct RecRun {
++    uint32_t first;        // its first triangle
++    uint16_t id_lo, id_hi; // the matrix ids its triangles ride
++    GxTriangle st;         // fill_tri_state's answer, for the card
++    const uint32_t *tex_rgba;
++    int tw, th;
++    uint8_t tex_wrap, tex_scale;
++    uint32_t tex_id, poly_attr, teximage;
++};
++/* LEAN FRAMES (step 5.2b, gx_record_configure): the card draws the record,
++   so a recorded frame is ONLY recorded -- vertex() stores the vertex and
++   assembles its triangles as indices by push_vertex's own rules (Rec::strip
++   is the primitive's record indices, as g.strip is its vertices), and
++   project(), the near clip and the 200-byte triangles are not run at all.
++   Whatever wants triangles gets them made from the record, by the code that
++   always made them (rec_materialise): gx_render for a frame the card does not
++   take whole, the card's settle and capture, gx_record_to_list for a card
++   that cannot draw the record, and gx_polygons (a copy, Rec::view, so a probe
++   in the middle of a frame reads the triangles so far). */
++struct Rec {
++    int on;                // this frame is being recorded
++    int bad;               // why recording stopped this frame (0 it did not)
++    int lean;              // and ONLY recorded: g.tris is empty until `listed`
++    int listed;            // a lean frame's triangles were put in g.tris
++    uint32_t strip_base;   // the record index of g.strip[0]
++    std::vector<RecVtx> v;
++    std::vector<uint16_t> idx;      // a frame holds fewer than 0xFFFF vertices
++    std::vector<RecRun> runs;
++    std::vector<RecMtx> mtx;
++    std::vector<uint32_t> strip;    // lean: the primitive's record indices
++    std::vector<GxTriangle> view;   // lean: gx_polygons' copy
++    /* THE MATRIX SHAPE (interp3ds' pairing): a hash of the matrix-parameter
++       commands (LOAD, MULT, SCALE, TRANS) and their modes since the last
++       vertex, run interp1's IpGroup::shape. Two ids of one key with
++       different shapes are different kinds of draw. */
++    uint32_t shape;
++    int geom;              // a vertex came since the last matrix command
++};
++Rec g_rec;
++constexpr uint32_t REC_SHAPE0 = 2166136261u;
++inline void rec_cmd(uint8_t cmd) {   // exec: a matrix-parameter command (0x16-0x1C)
++    Rec &R = g_rec;
++    if (R.geom) { R.shape = REC_SHAPE0; R.geom = 0; }
++    R.shape = (R.shape ^ (uint32_t)(cmd | ((g.mode & 3) << 8))) * 16777619u;
++}
++enum { REC_OK = 0, REC_IDS, REC_STRIP };
++int g_rec_lean_cfg;   // gx_record_configure
++int g_rec_id_stats;   // gx_record_id_stats
++
++// SM64DS_GXREC: 1 record and check every frame (rec_check), 2 record only;
++// unset, a card that asked for lean frames (gx_record_configure) records.
++int rec_wanted() {
++    static int v = -1;
++    if (v < 0) {
++        const char *e = getenv("SM64DS_GXREC");
++        v = (e && *e >= '1' && *e <= '9') ? *e - '0' : 0;
++    }
++    return v ? v : (g_rec_lean_cfg ? 2 : 0);
++}
++
++// gx_reset: a new frame's record. Not with the smoother (its grids and
++// sub-triangles are not push_vertex's), the motion recorder (its replays
++// re-enter the emit path) or the star-geometry probe on.
++void rec_frame_begin() {
++    Rec &R = g_rec;
++    R.v.clear();
++    R.idx.clear();
++    R.runs.clear();
++    R.mtx.clear();
++    R.strip.clear();
++    /* room for a course's frame up front (a no-op once there): push_back
++       growing these mid-frame was ~3% of a BoB frame's samples on the 3DS,
++       where the record's buffers trade places with the card's each frame */
++    R.v.reserve(8192);
++    R.idx.reserve(16384);
++    R.runs.reserve(256);
++    R.mtx.reserve(1024);
++    R.strip.reserve(64);
++    R.bad = REC_OK;
++    R.shape = REC_SHAPE0;
++    R.geom = 0;
++    R.on = rec_wanted() && smooth_lvl() <= 0 && !g_ip_armed && !g_stargeo.on;
++    R.lean = R.on && g_rec_lean_cfg;
++    R.listed = 0;
++}
++
++void rec_stop(int why) {
++    g_rec.on = 0;
++    g_rec.bad = why;
++}
++
++// A new matrix id: the live matrices, viewport and keys (false: the record
++// stopped, too many ids).
++inline bool rec_new_id() {
++    Rec &R = g_rec;
++    /* the frame's first menu-wide question may set the viewport, and in
++       the list's own flow it is asked inside this vertex's project() */
++    (void)menu_wide();
++    if (R.mtx.size() >= 0x7FFF) { rec_stop(REC_IDS); return false; }
++    R.mtx.emplace_back();   // in place: the skinned title face makes ~490 a frame
++    RecMtx &m = R.mtx.back();
++    m.pos = g.pos;
++    m.proj = g.proj;
++    m.vp[0] = g.vp_x; m.vp[1] = g.vp_y; m.vp[2] = g.vp_w; m.vp[3] = g.vp_h;
++    m.sprite = g_menu_sprite;
++    m.src = g_ip_dma_src;
++    m.shape = R.shape;
++    m.vhash = 2166136261u;
++    m.nv = 0;
++    m.first = (uint32_t)R.v.size();
++    m.cs[0] = m.cs[1] = m.cs[2] = 0.0f;
++    m.persp = (m.proj.m[3] != 0.0f || m.proj.m[7] != 0.0f || m.proj.m[11] != 0.0f) ? 1 : 0;
++    return true;
++}
++
++// rec_vertex's per-id statistics (gx_record_id_stats)
++inline void rec_id_stat(RecMtx &m, int16_t x, int16_t y, int16_t z) {
++    uint32_t h = m.vhash;
++    h = (h ^ (uint16_t)x) * 16777619u;
++    h = (h ^ (uint16_t)y) * 16777619u;
++    h = (h ^ (uint16_t)z) * 16777619u;
++    m.vhash = h;
++    m.cs[0] += x;
++    m.cs[1] += y;
++    m.cs[2] += z;
++    ++m.nv;
++}
++
++// vertex(), before push_vertex: `new_id` is step 5's matrix-dirty flag.
++inline void rec_vertex(int16_t x, int16_t y, int16_t z, bool new_id) {
++    Rec &R = g_rec;
++    if (new_id || R.mtx.empty()) {
++        if (!rec_new_id()) return;
++    }
++    R.geom = 1;
++    if (R.v.size() >= 0xFFFF) { rec_stop(REC_IDS); return; }   // 16-bit indices
++    if (g.strip.empty()) R.strip_base = (uint32_t)R.v.size();
++    /* the id, and in bit 15 whether its projection is a perspective one (the
++       near-plane rule, ntr/gx.h GxRecVertex) */
++    const bool persp = R.mtx.back().persp != 0;   // its proj's, kept when it was made
++    const uint16_t id = (uint16_t)((R.mtx.size() - 1) | (persp ? 0x8000u : 0u));
++    R.v.push_back({x, y, z, id, g.color, g.u, g.v});
++    if (g_rec_id_stats) rec_id_stat(R.mtx.back(), x, y, z);
++}
++
++inline uint32_t rec_id(const RecVtx &v) { return v.id & 0x7FFFu; }
++
++// One triangle into the record: three record indices, under the run the live
++// state makes (a new one at the first triangle after a state change), whose
++// id range it widens.
++inline void rec_push_tri(uint32_t ia, uint32_t ib, uint32_t ic, bool new_run) {
++    Rec &R = g_rec;
++    const uint32_t da = rec_id(R.v[ia]), db = rec_id(R.v[ib]), dc = rec_id(R.v[ic]);
++    const uint32_t lo = da < db ? (da < dc ? da : dc) : (db < dc ? db : dc);
++    const uint32_t hi = da > db ? (da > dc ? da : dc) : (db > dc ? db : dc);
++    if (new_run || R.runs.empty()) {
++        RecRun r{};
++        r.id_lo = (uint16_t)lo;
++        r.id_hi = (uint16_t)hi;
++        r.first = (uint32_t)(R.idx.size() / 3);
++        fill_tri_state(r.st);
++        r.tex_rgba = g.tex_rgba;
++        r.tw = g.tw;
++        r.th = g.th;
++        r.tex_wrap = g.tex_wrap;
++        r.tex_scale = g.tex_scale;
++        r.tex_id = g.tex_id;
++        r.poly_attr = g.poly_attr;
++        r.teximage = g_teximage;
++        R.runs.push_back(r);
++    } else {
++        RecRun &r = R.runs.back();
++        if (lo < r.id_lo) r.id_lo = (uint16_t)lo;
++        if (hi > r.id_hi) r.id_hi = (uint16_t)hi;
++    }
++    R.idx.push_back((uint16_t)ia);
++    R.idx.push_back((uint16_t)ib);
++    R.idx.push_back((uint16_t)ic);
++}
++
++// emit_tri: the three corners must be rows of the strip push_vertex keeps.
++inline void rec_tri(const GxVertex &a, const GxVertex &b, const GxVertex &c, bool new_run) {
++    Rec &R = g_rec;
++    const GxVertex *s = g.strip.data();
++    const size_t n = g.strip.size();
++    const size_t ia = (size_t)(&a - s), ib = (size_t)(&b - s), ic = (size_t)(&c - s);
++    if (!s || ia >= n || ib >= n || ic >= n || R.strip_base + n > R.v.size()) {
++        rec_stop(REC_STRIP);
++        return;
++    }
++    rec_push_tri(R.strip_base + (uint32_t)ia, R.strip_base + (uint32_t)ib,
++                 R.strip_base + (uint32_t)ic, new_run);
++}
++
++/* A lean frame's triangle: emit_tri's counting, and the frame's depth key.
++   push_screen_tri and push_unclipped_tri note a triangle drawn through a
++   constant-w projection (g_frame_ortho: the frame keeps Z, frame_wdepth);
++   the projection is the one of the triangle's newest vertex. */
++inline void rec_lean_tri(uint32_t a, uint32_t b, uint32_t c) {
++    Rec &R = g_rec;
++    ++g_s5_frame[S5_TRIS];
++    const bool new_run = g_s5_state_dirty;
++    if (new_run) { ++g_s5_frame[S5_RUNS]; g_s5_state_dirty = false; }
++    const uint32_t last = a > b ? (a > c ? a : c) : (b > c ? b : c);
++    if (!(R.v[last].id & 0x8000u)) g_frame_ortho = true;   // its projection is constant-w
++    rec_push_tri(a, b, c, new_run);
++}
++
++// vertex(), lean: push_vertex's assembly, on record indices.
++inline void rec_lean_vertex() {
++    Rec &R = g_rec;
++    R.strip.push_back((uint32_t)R.v.size() - 1);
++    const size_t n = R.strip.size();
++    const uint32_t *s = R.strip.data();
++    switch (g.prim) {
++        case 0:                                        // separate triangles
++            if (n == 3) {
++                rec_lean_tri(s[0], s[1], s[2]);
++                R.strip.clear();
++            }
++            break;
++        case 1:                                        // separate quads
++            if (n == 4) {
++                rec_lean_tri(s[0], s[1], s[2]);
++                rec_lean_tri(s[0], s[2], s[3]);
++                R.strip.clear();
++            }
++            break;
++        case 2:                                        // triangle strip
++            if (n >= 3) {
++                const size_t i0 = n - 3, i1 = n - 2, i2 = n - 1;
++                if ((n - 3) & 1)                        // alternate winding
++                    rec_lean_tri(s[i1], s[i0], s[i2]);
++                else
++                    rec_lean_tri(s[i0], s[i1], s[i2]);
++            }
++            break;
++        case 3:                                        // quad strip
++            if (n >= 4 && (n % 2) == 0) {
++                const size_t i0 = n - 4, i1 = n - 3, i2 = n - 2, i3 = n - 1;
++                rec_lean_tri(s[i0], s[i1], s[i3]);
++                rec_lean_tri(s[i0], s[i3], s[i2]);
++            }
++            break;
++        default: break;
++    }
++}
++
+ void emit_tri(const GxVertex &a, const GxVertex &b, const GxVertex &c,
+               const GxRaw &ra, const GxRaw &rb, const GxRaw &rc) {
+-    smooth_count(SMOOTH_COUNT_IN, 1);
++    ++g_smooth_in;   // SMOOTH_COUNT_IN, summed (see per_frame_answers_reset)
++    ++g_s5_frame[S5_TRIS];
++    const bool new_run = g_s5_state_dirty;
++    if (new_run) { ++g_s5_frame[S5_RUNS]; g_s5_state_dirty = false; }
++    if (g_rec.on) rec_tri(a, b, c, new_run);
+     /* OFF IS ONE COMPARE. smooth_level() is a load of a file-scope int that
+        walk_window sets once at boot; with the setting absent it is 0 and this
+        function is the same call it always was. */
+-    if (smooth_level() > 0) {
++    if (smooth_lvl() > 0) {
+         const int pf = smooth_prof_on();
+         const long long t0 = pf ? smooth_prof_ticks() : 0;
+         const int took = smooth_try(a, b, c, ra, rb, rc);
+@@ -1820,20 +2189,215 @@ void push_vertex(const GxVertex &v, const GxRaw *r) {
+ 
+ void vertex(int16_t x, int16_t y, int16_t z) {
+     g.vx = x; g.vy = y; g.vz = z;
+-    if (g.prim < 0) return;
++    // a dry frame (gx_frame_dry) makes no picture: no vertex, no triangle
++    if (g.prim < 0 || g_lm_dry) return;
++    ++g_s5_frame[S5_VERTS];
++    const bool new_id = g_s5_mtx_dirty;
++    if (new_id) { ++g_s5_frame[S5_MTX]; g_s5_mtx_dirty = false; }
++    if (g_rec.on) {
++        rec_vertex(x, y, z, new_id);
++        if (g_rec.lean) {   // step 5.2b: recorded only (see struct Rec)
++            if (g_rec.on) rec_lean_vertex();
++            return;
++        }
++    }
+     /* The raw half of the vertex, for the shape store. With the setting
+        absent it is filled with a pair of generations that can never match,
+        so the store is unreachable rather than merely unused. */
++    if (smooth_lvl() <= 0) {
++        push_vertex(project(x, y, z), 0);
++        return;
++    }
+     GxRaw r = g_raw_dead;
+-    if (smooth_level() > 0) {
+-        mtx_gen_update();
+-        r.x = x; r.y = y; r.z = z;
+-        r.nrm = g.nrm_raw;
+-        r.mgen = g_mtx_gen;
+-        r.ngen = g.nrm_gen;
+-        r.has_normal = (uint8_t)(g.normal_live ? 1 : 0);
++    mtx_gen_update();
++    r.x = x; r.y = y; r.z = z;
++    r.nrm = g.nrm_raw;
++    r.mgen = g_mtx_gen;
++    r.ngen = g.nrm_gen;
++    r.has_normal = (uint8_t)(g.normal_live ? 1 : 0);
++    push_vertex(project(x, y, z), &r);
++}
++
++/* THE RECORD BACK INTO TRIANGLES (step 5, see struct Rec): every vertex
++   through project() under the matrices its id recorded, then every triangle
++   through emit_tri under its run's state, with the projection and viewport of
++   the vertex that completed it (push_vertex emits a triangle at its newest
++   vertex, the largest of its three indices). What those read is put back
++   afterwards, and so are the counters they bump. `out` gets the triangles. */
++void rec_materialise(std::vector<GxTriangle> &out) {
++    Rec &R = g_rec;
++    const Mat pos = g.pos, proj = g.proj;
++    const int vp[4] = {g.vp_x, g.vp_y, g.vp_w, g.vp_h};
++    const int sprite = g_menu_sprite;
++    const uint32_t color = g.color;
++    const float u = g.u, v = g.v;
++    const int normal_live = g.normal_live;
++    const uint32_t *tex_rgba = g.tex_rgba;
++    const int tw = g.tw, th = g.th;
++    const uint8_t tex_wrap = g.tex_wrap, tex_scale = g.tex_scale;
++    const uint32_t tex_id = g.tex_id, poly_attr = g.poly_attr, teximage = g_teximage;
++    const bool ortho = g_frame_ortho;
++    unsigned s5[S5_N];
++    std::memcpy(s5, g_s5_frame, sizeof s5);
++    const bool s5_state = g_s5_state_dirty;
++    const uint64_t smooth_in = g_smooth_in, smooth_out = g_smooth_out;
++    const int on = R.on;
++    R.on = 0;
++
++    auto ride = [&](uint16_t id) {
++        const RecMtx &m = R.mtx[id];
++        g.pos = m.pos;
++        g.proj = m.proj;
++        g.vp_x = m.vp[0]; g.vp_y = m.vp[1]; g.vp_w = m.vp[2]; g.vp_h = m.vp[3];
++        g_menu_sprite = m.sprite;
++    };
++    static std::vector<GxVertex> pv;
++    pv.resize(R.v.size());
++    g.normal_live = 0;
++    for (size_t k = 0; k < R.v.size(); ++k) {
++        const RecVtx &rv = R.v[k];
++        ride((uint16_t)rec_id(rv));
++        g.color = rv.color;
++        g.u = rv.u;
++        g.v = rv.v;
++        pv[k] = project(rv.x, rv.y, rv.z);
++    }
++    std::vector<GxTriangle> keep;
++    keep.swap(g.tris);
++    out.clear();
++    g.tris.swap(out);
++    const size_t ntri = R.idx.size() / 3;
++    for (size_t r = 0; r < R.runs.size(); ++r) {
++        const RecRun &run = R.runs[r];
++        g.tex_rgba = run.tex_rgba;
++        g.tw = run.tw;
++        g.th = run.th;
++        g.tex_wrap = run.tex_wrap;
++        g.tex_scale = run.tex_scale;
++        g.tex_id = run.tex_id;
++        g.poly_attr = run.poly_attr;
++        g_teximage = run.teximage;
++        const size_t end = r + 1 < R.runs.size() ? R.runs[r + 1].first : ntri;
++        for (size_t t = run.first; t < end; ++t) {
++            const uint32_t a = R.idx[t * 3], b = R.idx[t * 3 + 1], c = R.idx[t * 3 + 2];
++            const uint32_t last = a > b ? (a > c ? a : c) : (b > c ? b : c);
++            ride((uint16_t)rec_id(R.v[last]));
++            emit_tri(pv[a], pv[b], pv[c], g_raw_dead, g_raw_dead, g_raw_dead);
++        }
++    }
++    g.tris.swap(out);
++    g.tris.swap(keep);
++
++    g.pos = pos;
++    g.proj = proj;
++    g.vp_x = vp[0]; g.vp_y = vp[1]; g.vp_w = vp[2]; g.vp_h = vp[3];
++    g_menu_sprite = sprite;
++    g.color = color;
++    g.u = u;
++    g.v = v;
++    g.normal_live = normal_live;
++    g.tex_rgba = tex_rgba;
++    g.tw = tw;
++    g.th = th;
++    g.tex_wrap = tex_wrap;
++    g.tex_scale = tex_scale;
++    g.tex_id = tex_id;
++    g.poly_attr = poly_attr;
++    g_teximage = teximage;
++    g_frame_ortho = ortho;
++    std::memcpy(g_s5_frame, s5, sizeof s5);
++    g_s5_state_dirty = s5_state;
++    g_smooth_in = smooth_in;
++    g_smooth_out = smooth_out;
++    R.on = on;
++}
++
++/* A lean frame's triangles into g.tris (struct Rec): made from the record
++   when the list is wanted, and made again if triangles were recorded since. */
++uint32_t g_rec_listed_tris;
++void rec_lean_list() {
++    Rec &R = g_rec;
++    if (!R.lean || !R.on) return;
++    const uint32_t n = (uint32_t)(R.idx.size() / 3);
++    if (R.listed && g_rec_listed_tris == n) return;
++    g.tris.clear();
++    rec_materialise(R.view);
++    g.tris.swap(R.view);
++    R.listed = 1;
++    g_rec_listed_tris = n;
++}
++
++// Two triangles alike in everything the card and the raster read (the
++// normals, which only the smoother reads, aside); floats compared bit for bit.
++bool rec_same_tri(const GxTriangle &p, const GxTriangle &q) {
++    for (int k = 0; k < 3; ++k) {
++        const GxVertex &a = p.v[k], &b = q.v[k];
++        const float fa[10] = {a.x, a.y, a.z, a.w, a.u, a.v, a.vx, a.vy, a.vz, a.vw};
++        const float fb[10] = {b.x, b.y, b.z, b.w, b.u, b.v, b.vx, b.vy, b.vz, b.vw};
++        if (std::memcmp(fa, fb, sizeof fa) != 0 || a.color != b.color) return false;
++    }
++    return p.tex == q.tex && p.tw == q.tw && p.th == q.th && p.tex_scale == q.tex_scale &&
++           p.tex_id == q.tex_id && p.cull == q.cull && p.alpha == q.alpha && p.wrap == q.wrap &&
++           p.translucent == q.translucent && p.mode == q.mode && p.polyid == q.polyid &&
++           p.depth_eq == q.depth_eq && p.fog == q.fog && p.dbg_tex == q.dbg_tex;
++}
++
++/* gx_render, SM64DS_GXREC=1: the frame's record materialised and compared
++   with its polygon list. Every 120 frames a [gxrec] line: how many were
++   recorded and alike, and what was in them. */
++void rec_check() {
++    if (rec_wanted() != 1 || g_rec.lean) return;
++    static unsigned frames, recorded, alike, differ, stopped[3], shown;
++    static unsigned long long verts, tris, runs, ids;
++    static std::vector<GxTriangle> m;
++    ++frames;
++    if (!g_rec.on) {
++        ++stopped[g_rec.bad < 3 ? g_rec.bad : 0];
++    } else {
++        ++recorded;
++        rec_materialise(m);
++        verts += g_rec.v.size();
++        tris += g_rec.idx.size() / 3;
++        runs += g_rec.runs.size();
++        ids += g_rec.mtx.size();
++        size_t bad = m.size() == g.tris.size() ? 0 : 1, first = (size_t)-1;
++        const size_t n = m.size() < g.tris.size() ? m.size() : g.tris.size();
++        for (size_t i = 0; i < n; ++i)
++            if (!rec_same_tri(m[i], g.tris[i])) {
++                if (first == (size_t)-1) first = i;
++                ++bad;
++            }
++        if (bad) {
++            ++differ;
++            if (shown < 8) {
++                ++shown;
++                std::fprintf(stderr, "[gxrec] DIFFER: list %u tris, record %u; %u unlike, first at %d\n",
++                             (unsigned)g.tris.size(), (unsigned)m.size(), (unsigned)bad,
++                             first == (size_t)-1 ? -1 : (int)first);
++                if (first != (size_t)-1) {
++                    const GxTriangle &p = g.tris[first], &q = m[first];
++                    std::fprintf(stderr, "[gxrec]   list   v0 (%.3f %.3f %.5f %.3f) uv (%.2f %.2f) c %08lx tex %p attr a%u m%u id%u\n"
++                                 "[gxrec]   record v0 (%.3f %.3f %.5f %.3f) uv (%.2f %.2f) c %08lx tex %p attr a%u m%u id%u\n",
++                                 p.v[0].x, p.v[0].y, p.v[0].z, p.v[0].w, p.v[0].u, p.v[0].v,
++                                 (unsigned long)p.v[0].color, (const void *)p.tex, p.alpha, p.mode, p.polyid,
++                                 q.v[0].x, q.v[0].y, q.v[0].z, q.v[0].w, q.v[0].u, q.v[0].v,
++                                 (unsigned long)q.v[0].color, (const void *)q.tex, q.alpha, q.mode, q.polyid);
++                }
++            }
++        } else {
++            ++alike;
++        }
++    }
++    if (frames % 120 == 0) {
++        const double r = recorded ? (double)recorded : 1.0;
++        std::fprintf(stderr, "[gxrec] frames %u-%u: %u recorded, %u alike, %u differ; not recorded "
++                     "(off %u, ids %u, strip %u); per recorded frame verts %.0f tris %.0f runs %.0f ids %.0f\n",
++                     frames - 119, frames, recorded, alike, differ, stopped[0], stopped[1],
++                     stopped[2], verts / r, tris / r, runs / r, ids / r);
++        recorded = alike = differ = 0;
++        stopped[0] = stopped[1] = stopped[2] = 0;
++        verts = tris = runs = ids = 0;
+     }
+-    push_vertex(project(x, y, z), smooth_level() > 0 ? &r : 0);
+ }
+ 
+ // --- command execution ------------------------------------------------------
+@@ -1950,9 +2514,224 @@ void mtx_load_log(uint8_t cmd, const uint32_t *p) {
+ 
+ int param_count(uint8_t cmd);   /* defined below; the trap needs it */
+ 
++/* THE LIST MEMO'S CAPTURE (gx_list_memo, at gx_write_fifo_n): while a display
++   list runs the ordinary way to be kept, exec notes each command here: the
++   memo replays only lists of BEGIN / END, the vertices, COLOR, NORMAL,
++   TEXCOORD, NOP and MTX_RESTORE (no state a run keeps), and what of the entry
++   state they read before writing it is what the list's key covers. A model's
++   list picks its bones' matrices with MTX_RESTORE between its vertices: those
++   run again at a replay (the matrices are this frame's), and the list is kept
++   as segments, one after each. A list with a NORMAL (and no normal-source
++   texgen) runs its COLORs and NORMALs again too, so its vertices take this
++   frame's lighting and its key leaves the lighting out: a lit model that
++   turns, or that the camera turns around, is still replayed. */
++enum { LM_R_COLOR = 1, LM_R_UV = 2, LM_R_VXYZ = 4, LM_R_LIGHT = 8, LM_R_TEXC = 16 };
++enum { LM_W_COLOR = 1, LM_W_UV = 2, LM_W_RAW = 4, LM_W_VXYZ = 8, LM_W_PRIM = 16, LM_W_NRM = 32,
++       LM_W_PARITY = 64 };
++const uint8_t kLmCmds[] = {0x00, 0x20, 0x21, 0x22, 0x23, 0x24, 0x25, 0x26, 0x27, 0x28, 0x40, 0x41};
++enum { LM_NCMD = sizeof kLmCmds };
++struct LmLive {             // an MTX_RESTORE, COLOR or NORMAL and where it came
++    uint8_t cmd;
++    uint32_t param;
++    uint32_t v, t;          // the record's vertex and index counts then
++};
++struct LmCap {
++    int on;
++    int bad;          // a command the memo does not replay, or a vertex before BEGIN / END
++    int prim_known;   // a BEGIN or END came: the vertices' primitive is the list's own
++    int bad_cmd;      // the first command it does not replay (-1: none)
++    uint32_t reads, writes;
++    uint32_t cmd_n[LM_NCMD];
++    uint32_t slots;   // the matrix stack slots its MTX_RESTOREs read
++    int has_normal, texgen2;   // a NORMAL came; one under normal-source texgen
++    std::vector<LmLive> live;
++};
++LmCap g_lm;
++void lm_cap_abort();    // gx_write_fifo_n's section: a keeping ends unkept
++void lm_frame_reset();  // gx_reset: nothing open or pending across frames
++
++inline void lm_vertex(bool partial) {
++    LmCap &c = g_lm;
++    if (!c.prim_known) c.bad = 1;
++    if (!(c.writes & LM_W_COLOR)) c.reads |= LM_R_COLOR;
++    if (!(c.writes & LM_W_UV)) c.reads |= LM_R_UV;
++    if (partial && !(c.writes & LM_W_VXYZ)) c.reads |= LM_R_VXYZ;
++    c.writes |= LM_W_VXYZ;
++}
++
++void lm_note(uint8_t cmd, const uint32_t *p) {
++    LmCap &c = g_lm;
++    if (cmd == 0x14) {   // MTX_RESTORE: a live command, in position or position-vector mode
++        if (g.mode != 1 && g.mode != 2) {
++            if (!c.bad) c.bad_cmd = cmd;
++            c.bad = 1;
++            return;
++        }
++        c.slots |= 1u << (p[0] & 31);
++        c.live.push_back(LmLive{cmd, p[0], (uint32_t)g_rec.v.size(), (uint32_t)g_rec.idx.size()});
++        return;
++    }
++    if (cmd == 0x20 || cmd == 0x21) {   // live too if the list turns out lit (lm_cap_end)
++        c.live.push_back(LmLive{cmd, p[0], (uint32_t)g_rec.v.size(), (uint32_t)g_rec.idx.size()});
++        if (cmd == 0x21) {
++            c.has_normal = 1;
++            if (((g_teximage >> 30) & 3) == 2) c.texgen2 = 1;
++        }
++    }
++    int s = 0;
++    while (s < LM_NCMD && kLmCmds[s] != cmd) ++s;
++    if (s == LM_NCMD) {
++        if (!c.bad) c.bad_cmd = cmd;
++        c.bad = 1;
++        return;
++    }
++    ++c.cmd_n[s];
++    switch (cmd) {
++        case 0x20: c.writes |= LM_W_COLOR; break;
++        case 0x21:
++            c.reads |= LM_R_LIGHT;
++            c.writes |= LM_W_COLOR | LM_W_NRM;
++            if (((g_teximage >> 30) & 3) == 2) c.writes |= LM_W_UV;
++            break;
++        case 0x22: c.reads |= LM_R_TEXC; c.writes |= LM_W_UV | LM_W_RAW; break;
++        case 0x23: case 0x24: lm_vertex(false); break;
++        case 0x25: case 0x26: case 0x27: case 0x28: lm_vertex(true); break;
++        case 0x40: c.prim_known = 1; c.writes |= LM_W_PRIM | LM_W_PARITY; break;
++        case 0x41: c.prim_known = 1; c.writes |= LM_W_PRIM; break;
++        default: break;
++    }
++}
++
++// NORMAL (0x21): the lighting of word w under the direction matrix v.
++void normal_light(uint32_t w, const Mat &v) {
++    if (mat_log()) mat_note_normal(g.poly_attr);
++    // 3 x 10-bit signed, 1.9 fixed point.
++    auto n10 = [](uint32_t x) {
++        return (static_cast<int32_t>(x << 22) >> 22) / 512.0f;
++    };
++    float nx = n10(w & 0x3FF);
++    float ny = n10((w >> 10) & 0x3FF);
++    float nz = n10((w >> 20) & 0x3FF);
++    /* texgen mode 2: normal-source (env mapping) -- offset the
++       latched texcoord by the raw normal through the tex matrix */
++    if (((g_teximage >> 30) & 3) == 2) {
++        g.u = g.raw_u + (nx * g.tex.m[0] + ny * g.tex.m[4] +
++                         nz * g.tex.m[8]) * (1.0f / 16.0f);
++        g.v = g.raw_v + (nx * g.tex.m[1] + ny * g.tex.m[5] +
++                         nz * g.tex.m[9]) * (1.0f / 16.0f);
++    }
++
++    // Normals are transformed by the directional matrix, not position.
++    const float tx = nx * v.m[0] + ny * v.m[4] + nz * v.m[8];
++    const float ty = nx * v.m[1] + ny * v.m[5] + nz * v.m[9];
++    const float tz = nx * v.m[2] + ny * v.m[6] + nz * v.m[10];
++    const float len = std::sqrt(tx * tx + ty * ty + tz * tz);
++    // one divide, not three (no divide instruction to spare on the ARM11's VFP)
++    const float inv = len > 1e-6f ? 1.0f / len : 0.0f;
++    nx = tx * inv;
++    ny = ty * inv;
++    nz = len > 1e-6f ? tz * inv : 1;
++
++    /* MDL: latch it for the smoother. Same value, same space, same
++       moment the hardware uses it: nothing below this line reads
++       these two fields, so lighting is bit-for-bit what it was. */
++    g.nrm[0] = nx; g.nrm[1] = ny; g.nrm[2] = nz;
++    g.normal_live = 1;
++    /* MDL2: and the RAW payload beside it, with the matrix generation
++       it was latched under, for the shape store (ntr/smooth.h). This
++       is the number the MODEL carries; the three floats above are
++       what one particular matrix made of it. Behind the level check,
++       so a run with the setting absent pays one compare on a
++       file-scope int and nothing else. */
++    if (smooth_lvl() > 0) {
++        mtx_gen_update();
++        g.nrm_raw = w & 0x3FFFFFFFu;
++        g.nrm_gen = g_mtx_gen;
++    }
++
++    /* WHICH LIGHTS ARE ON IS THE POLYGON'S OWN BUSINESS. GBATEK puts
++       the four light-enable flags in POLYGON_ATTR bits 0-3, so the
++       material that is latched when a NORMAL executes decides it and
++       nothing else does. The engine had no way to read them: the only
++       source of light_mask was gx_enable_lights(), which is a HARNESS
++       call -- the BMD smokes and walk_window's own level path use it
++       to stand a fixed light up in front of hand-fed geometry that
++       carries no POLYGON_ATTR at all. On the SCENE path nobody calls
++       it, so the mask stayed 0, every NORMAL fell through the loop
++       below, and the vertex colour came out as pure emission. With
++       SPE_EMI at 0 -- which is what every material in this game
++       writes -- that is black, and a fully textured, fully rasterised
++       model draws as a solid silhouette.
++
++       Measured in this tree before the change (SM64DS_MAT_LOG):
++
++         scene 390   1092 NORMALs, all under POLYGON_ATTR 001f8081
++                     (light 0 enabled), engine light_mask 0
++         level 1     1442 NORMALs, all under POLYGON_ATTR 011f8081
++                     (light 0 enabled), engine light_mask 1
++
++       and in both runs ZERO NORMALs executed under any of the
++       lights=0000 materials. So reading the bits is exactly what the
++       level path was already doing by accident and is what the scene
++       path was missing.
++
++       light_mask is OR-ed in rather than replaced because the harness
++       geometry it exists for never emits a POLYGON_ATTR: dropping it
++       would darken the smokes instead. It can only ever ADD a light,
++       so nothing that is lit today can go dark through this line. */
++    const uint32_t lmask = (g.poly_attr & 0xFu) | g.light_mask;
++    float c[3] = {g.emission[0], g.emission[1], g.emission[2]};
++    for (int i = 0; i < 4; ++i) {
++        if (!((lmask >> i) & 1)) continue;
++        const State::Light &L = g.lights[i];
++        // GBATEK: diffuse level is max(0, -dot(light_vector, normal)).
++        float d = -(L.dx * nx + L.dy * ny + L.dz * nz);
++        if (d < 0) d = 0;
++        const float lc[3] = {L.r, L.g, L.b};
++        for (int k = 0; k < 3; ++k)
++            c[k] += g.diffuse[k] * lc[k] * d + g.ambient[k] * lc[k];
++    }
++    auto ch = [](float f) {
++        const int i = static_cast<int>(f * 255.0f + 0.5f);
++        return static_cast<uint32_t>(i < 0 ? 0 : (i > 255 ? 255 : i));
++    };
++    g.color = 0xFF000000u | (ch(c[0]) << 16) | (ch(c[1]) << 8) | ch(c[2]);
++}
++
++/* A DRY FRAME'S NORMALS (gx_frame_dry). No vertex takes their colour there,
++   so a NORMAL is lit only when what it leaves can be seen: before any
++   command but those that neither read nor change its inputs (another
++   NORMAL, a vertex, a TEXCOORD, BEGIN/END, an MTX_RESTORE of the position
++   stack once the direction matrix it was under is kept), before a list's
++   key (lm_start) and at the frame's end. The colour, the normal and
++   normal_live it leaves are the ones it would have left; only the colours
++   in between, which vertices alone read, are not made. Never with texgen
++   2 (a NORMAL that moves the texcoord), SM64DS_MAT_LOG or the smoother. */
++uint32_t g_nrm_word;
++bool g_nrm_pend, g_nrm_kept;
++Mat g_nrm_vec;
++void nrm_resolve() {
++    g_nrm_pend = false;
++    normal_light(g_nrm_word, g_nrm_kept ? g_nrm_vec : g.vec);
++    g_nrm_kept = false;
++}
++inline void nrm_before(uint8_t cmd) {
++    if (cmd == 0x00 || cmd == 0x21 || cmd == 0x22 || (cmd >= 0x23 && cmd <= 0x28) ||
++        cmd == 0x40 || cmd == 0x41)
++        return;
++    if (cmd == 0x14 && (g.mode == MTX_POS || g.mode == MTX_POSVEC)) {
++        if (!g_nrm_kept) { g_nrm_vec = g.vec; g_nrm_kept = true; }
++        return;
++    }
++    nrm_resolve();
++}
++
+ void exec(uint8_t cmd, const uint32_t *p, int np) {
+     (void)np;
++    if (g_nrm_pend) nrm_before(cmd);
+     if (g_ip_rec) ip_push(IPK_CMD, cmd, np, p);
++    if (g_lm.on) lm_note(cmd, p);
++    if ((unsigned)(cmd - 0x16) <= 6u && g_rec.on) rec_cmd(cmd);
+     if (!g_ip_replaying) {
+         ++g_cmd_n[cmd];
+         if (cmd == 0x50) g_swap_param = p[0];
+@@ -2052,100 +2831,16 @@ void exec(uint8_t cmd, const uint32_t *p, int np) {
+             g.color = bgr555_to_argb(static_cast<uint16_t>(p[0] & 0x7FFF));
+             g.normal_live = 0;   /* MDL: colour set by hand, not by lighting */
+             break;
+-        case 0x21: {                                             // NORMAL
+-            if (mat_log()) mat_note_normal(g.poly_attr);
+-            // 3 x 10-bit signed, 1.9 fixed point.
+-            auto n10 = [](uint32_t v) {
+-                return (static_cast<int32_t>(v << 22) >> 22) / 512.0f;
+-            };
+-            float nx = n10(p[0] & 0x3FF);
+-            float ny = n10((p[0] >> 10) & 0x3FF);
+-            float nz = n10((p[0] >> 20) & 0x3FF);
+-            /* texgen mode 2: normal-source (env mapping) -- offset the
+-               latched texcoord by the raw normal through the tex matrix */
+-            if (((g_teximage >> 30) & 3) == 2) {
+-                g.u = g.raw_u + (nx * g.tex.m[0] + ny * g.tex.m[4] +
+-                                 nz * g.tex.m[8]) * (1.0f / 16.0f);
+-                g.v = g.raw_v + (nx * g.tex.m[1] + ny * g.tex.m[5] +
+-                                 nz * g.tex.m[9]) * (1.0f / 16.0f);
++        case 0x21:                                               // NORMAL
++            if (g_lm_dry && ((g_teximage >> 30) & 3) != 2 && !mat_log() && smooth_lvl() <= 0) {
++                g_nrm_pend = true;   // lit when it can be seen (nrm_before)
++                g_nrm_kept = false;
++                g_nrm_word = p[0];
++                break;
+             }
+-
+-            // Normals are transformed by the directional matrix, not position.
+-            const Mat &v = g.vec;
+-            const float tx = nx * v.m[0] + ny * v.m[4] + nz * v.m[8];
+-            const float ty = nx * v.m[1] + ny * v.m[5] + nz * v.m[9];
+-            const float tz = nx * v.m[2] + ny * v.m[6] + nz * v.m[10];
+-            const float len = std::sqrt(tx * tx + ty * ty + tz * tz);
+-            nx = len > 1e-6f ? tx / len : 0;
+-            ny = len > 1e-6f ? ty / len : 0;
+-            nz = len > 1e-6f ? tz / len : 1;
+-
+-            /* MDL: latch it for the smoother. Same value, same space, same
+-               moment the hardware uses it: nothing below this line reads
+-               these two fields, so lighting is bit-for-bit what it was. */
+-            g.nrm[0] = nx; g.nrm[1] = ny; g.nrm[2] = nz;
+-            g.normal_live = 1;
+-            /* MDL2: and the RAW payload beside it, with the matrix generation
+-               it was latched under, for the shape store (ntr/smooth.h). This
+-               is the number the MODEL carries; the three floats above are
+-               what one particular matrix made of it. Behind the level check,
+-               so a run with the setting absent pays one compare on a
+-               file-scope int and nothing else. */
+-            if (smooth_level() > 0) {
+-                mtx_gen_update();
+-                g.nrm_raw = p[0] & 0x3FFFFFFFu;
+-                g.nrm_gen = g_mtx_gen;
+-            }
+-
+-            /* WHICH LIGHTS ARE ON IS THE POLYGON'S OWN BUSINESS. GBATEK puts
+-               the four light-enable flags in POLYGON_ATTR bits 0-3, so the
+-               material that is latched when a NORMAL executes decides it and
+-               nothing else does. The engine had no way to read them: the only
+-               source of light_mask was gx_enable_lights(), which is a HARNESS
+-               call -- the BMD smokes and walk_window's own level path use it
+-               to stand a fixed light up in front of hand-fed geometry that
+-               carries no POLYGON_ATTR at all. On the SCENE path nobody calls
+-               it, so the mask stayed 0, every NORMAL fell through the loop
+-               below, and the vertex colour came out as pure emission. With
+-               SPE_EMI at 0 -- which is what every material in this game
+-               writes -- that is black, and a fully textured, fully rasterised
+-               model draws as a solid silhouette.
+-
+-               Measured in this tree before the change (SM64DS_MAT_LOG):
+-
+-                 scene 390   1092 NORMALs, all under POLYGON_ATTR 001f8081
+-                             (light 0 enabled), engine light_mask 0
+-                 level 1     1442 NORMALs, all under POLYGON_ATTR 011f8081
+-                             (light 0 enabled), engine light_mask 1
+-
+-               and in both runs ZERO NORMALs executed under any of the
+-               lights=0000 materials. So reading the bits is exactly what the
+-               level path was already doing by accident and is what the scene
+-               path was missing.
+-
+-               light_mask is OR-ed in rather than replaced because the harness
+-               geometry it exists for never emits a POLYGON_ATTR: dropping it
+-               would darken the smokes instead. It can only ever ADD a light,
+-               so nothing that is lit today can go dark through this line. */
+-            const uint32_t lmask = (g.poly_attr & 0xFu) | g.light_mask;
+-            float c[3] = {g.emission[0], g.emission[1], g.emission[2]};
+-            for (int i = 0; i < 4; ++i) {
+-                if (!((lmask >> i) & 1)) continue;
+-                const State::Light &L = g.lights[i];
+-                // GBATEK: diffuse level is max(0, -dot(light_vector, normal)).
+-                float d = -(L.dx * nx + L.dy * ny + L.dz * nz);
+-                if (d < 0) d = 0;
+-                const float lc[3] = {L.r, L.g, L.b};
+-                for (int k = 0; k < 3; ++k)
+-                    c[k] += g.diffuse[k] * lc[k] * d + g.ambient[k] * lc[k];
+-            }
+-            auto ch = [](float f) {
+-                const int i = static_cast<int>(f * 255.0f + 0.5f);
+-                return static_cast<uint32_t>(i < 0 ? 0 : (i > 255 ? 255 : i));
+-            };
+-            g.color = 0xFF000000u | (ch(c[0]) << 16) | (ch(c[1]) << 8) | ch(c[2]);
++            g_nrm_pend = g_nrm_kept = false;   // this one overwrites all it left
++            normal_light(p[0], g.vec);
+             break;
+-        }
+         case 0x22:                                               // TEXCOORD (1.4 fx)
+             g.raw_u = static_cast<int16_t>(p[0] & 0xFFFF) / 16.0f;
+             g.raw_v = static_cast<int16_t>(p[0] >> 16) / 16.0f;
+@@ -2246,11 +2941,13 @@ void exec(uint8_t cmd, const uint32_t *p, int np) {
+                this line existed. */
+             g.strip_raw.clear();
+             g.strip_parity = 0;
++            g_rec.strip.clear();   /* a lean frame's strip (struct Rec) */
+             break;
+         case 0x41:                                               // END_VTXS
+             g.prim = -1;
+             g.strip.clear();
+             g.strip_raw.clear();
++            g_rec.strip.clear();
+             break;
+         case 0x50:                                               // SWAP_BUFFERS
+             /* rung R3b/BSWAP: latch, do not act. See THE PENDING SWAP above. */
+@@ -2293,6 +2990,12 @@ void exec(uint8_t cmd, const uint32_t *p, int np) {
+         }
+         default: break;
+     }
++    /* step 5's counts: what changes the current clip matrix or a run's state
++       (MTX_PUSH and MTX_STORE change neither; a texture-mode command only the
++       texture matrix, which is applied at TEXCOORD / NORMAL time) */
++    if ((cmd == 0x12 || (cmd >= 0x14 && cmd <= 0x1C)) && g.mode != MTX_TEX) g_s5_mtx_dirty = true;
++    else if (cmd == 0x60) g_s5_mtx_dirty = true;
++    else if (cmd == 0x29) g_s5_state_dirty = true;
+     /* SM64DS_STAR_TRAP: catch the exact matrix command that installs the
+        title star's blown-up transform, with the raw parameter words and the
+        host return addresses that issued it. The star's signature is a
+@@ -2348,14 +3051,22 @@ int g_queued = 0, g_qpos = 0;
+ uint32_t g_params[32];
+ int g_have = 0;
+ 
++/* param_count as a table, for the per-word state machine below. */
++struct ParamCounts {
++    uint8_t n[256];
++    ParamCounts() { for (int i = 0; i < 256; ++i) n[i] = (uint8_t)param_count((uint8_t)i); }
++};
++const ParamCounts g_param_counts;
++
+ void feed(uint32_t word) {
++    const uint8_t *const pc = g_param_counts.n;
+     if (g_queued == 0) {                       // expecting a command word
+         for (int i = 0; i < 4; ++i) g_queue[i] = static_cast<uint8_t>(word >> (i * 8));
+         g_queued = 4;
+         g_qpos = 0;
+         g_have = 0;
+         // Commands taking no parameters execute immediately.
+-        while (g_qpos < g_queued && param_count(g_queue[g_qpos]) == 0) {
++        while (g_qpos < g_queued && pc[g_queue[g_qpos]] == 0) {
+             exec(g_queue[g_qpos], nullptr, 0);
+             ++g_qpos;
+         }
+@@ -2364,11 +3075,11 @@ void feed(uint32_t word) {
+     }
+     const uint8_t cmd = g_queue[g_qpos];
+     g_params[g_have++] = word;
+-    if (g_have >= param_count(cmd)) {
++    if (g_have >= pc[cmd]) {
+         exec(cmd, g_params, g_have);
+         g_have = 0;
+         ++g_qpos;
+-        while (g_qpos < g_queued && param_count(g_queue[g_qpos]) == 0) {
++        while (g_qpos < g_queued && pc[g_queue[g_qpos]] == 0) {
+             exec(g_queue[g_qpos], nullptr, 0);
+             ++g_qpos;
+         }
+@@ -2384,7 +3095,13 @@ int g_port_have = 0;
+ }  // namespace
+ 
+ void gx_stream_note(uint32_t w);
+-void gx_write_fifo(uint32_t word) { ++g_fifo_n; gx_stream_note(word); feed(word); }
++int g_stream_hash_on = 1;   // gx_stream_hash_enable
++void gx_write_fifo(uint32_t word) {
++    if (g_lm.on) lm_cap_abort();
++    ++g_fifo_n;
++    if (g_stream_hash_on) gx_stream_note(word);
++    feed(word);
++}
+ 
+ void gx_set_matrix_slot(int slot, const float m[16]) {
+     if (slot < 0 || slot >= 32) return;
+@@ -2458,6 +3175,7 @@ GxGpuAaFn g_gpu_aa = nullptr;
+ }  // namespace
+ 
+ void gx_bind_texture(const uint32_t *rgba, int width, int height) {
++    g_s5_state_dirty = true;
+     g.tex_rgba = rgba;
+     g.tw = width;
+     g.th = height;
+@@ -2778,6 +3496,7 @@ void bind_from_vram() {
+ }  // namespace
+ 
+ void gx_teximage_param(uint32_t v) {
++    g_s5_state_dirty = true;
+     g_teximage = v;
+     ++g_ip_in_vram;
+     bind_from_vram();
+@@ -2785,6 +3504,7 @@ void gx_teximage_param(uint32_t v) {
+     if (g_ip_rec) ip_rec_bind_now();
+ }
+ void gx_pltt_base(uint32_t v) {
++    g_s5_state_dirty = true;
+     g_plttbase = v;
+     ++g_ip_in_vram;
+     bind_from_vram();
+@@ -2797,6 +3517,705 @@ void gx_pltt_base(uint32_t v) {
+ // it". Reset returns the previous value.
+ static uint32_t g_stream_hash = 2166136261u;
+ void gx_stream_note(uint32_t w) { g_stream_hash = (g_stream_hash ^ w) * 16777619u; }
++
++namespace {
++
++void fifo_run(const uint32_t *src, int n);
++
++/* THE LIST MEMO (gx_list_memo; the 3DS port, whose frames are lean records).
++   A course draws the same ~300 display lists every frame, and decoding them
++   (exec, vertex, the strip assembly) was a fifth of an Old 3DS's level frame
++   in Azahar. A list made only of geometry (LmCap) adds to the record what its
++   words and a little of the entry state decide: its vertices (all on one
++   matrix id, the live one or one made at its first vertex), its triangles in
++   order, the strip it leaves, and the state fields it writes. So the first
++   time a list runs it runs the ordinary way and that is kept; the next time
++   it comes with the same words and the same entry state its key covers
++   (only what it reads before writing: the colour, the texels, the last
++   vertex, the lighting for a NORMAL, the texture matrix for texgen), the
++   kept result is put into the record instead, by the record's own steps for
++   what the live state still decides (the matrix id, the triangles' runs).
++   Mode 2 runs both and compares (SM64DS_LIST_MEMO_VERIFY's [lmemo] lines). */
++int g_lm_mode;   // 0 off, 1 on, 2 verify
++int g_lm_dry;    // gx_frame_dry: a hit applies its state only (lm_replay_state)
++uint32_t g_lm_lists, g_lm_hits, g_lm_words_hit, g_lm_bad_verify;
++// why lists were not replayed, since the last report (gx_list_memo_report)
++enum { LMW_SHORT, LMW_NOREC, LMW_MIDCMD, LMW_OTHER, LMW_CMD, LMW_IDS, LMW_EARLY, LMW_KEY, LMW_SKIP,
++       LMW_KEEP, LMW_N };
++uint32_t g_lm_why[LMW_N], g_lm_why_cmd[256];
++// gx_list_begin's list (its first chunk is the next call from there), and a
++// replayed list's chunks still to come
++const uint32_t *g_lm_pend, *g_lm_skip_lo, *g_lm_skip_hi;
++int g_lm_pend_n;
++
++struct LmEntry {
++    uint32_t n = 0;
++    uint8_t ok = 0, tries = 0;
++    uint8_t misses = 0, skip = 0;     // key misses in a row (a lit list that moves), and the backoff
++    uint32_t reads = 0, writes = 0;
++    uint64_t sum = 0;                 // lm_sum of its words
++    std::vector<RecVtx> v;            // the vertices (their id is the live one's at replay)
++    std::vector<uint16_t> tri;        // corners, from the list's first vertex
++    // segment k: live command live_cmd[k - 1] (none for the first) with its
++    // parameter live[k - 1], then vertices seg_v[k] .. seg_v[k + 1] and
++    // triangles seg_t[k] .. seg_t[k + 1] (corners)
++    std::vector<uint8_t> live_cmd;
++    std::vector<uint32_t> live, seg_v, seg_t;
++    uint8_t relit = 0;                // its COLORs and NORMALs are live: the vertices take g.color
++    uint32_t slots = 0;
++    std::vector<uint32_t> key;        // lm_key's words for the entry state it was kept under
++    std::vector<uint32_t> strip;      // Rec::strip after it, the same way
++    uint32_t strip_base = 0;          // Rec::strip_base after it, the same way
++    uint32_t cmd_n[LM_NCMD] = {};
++    // the fields it writes (LM_W_*), as it leaves them
++    int16_t vx = 0, vy = 0, vz = 0;
++    int prim = -1, normal_live = 0, parity = 0;
++    uint32_t color = 0;
++    float u = 0, v_ = 0, raw_u = 0, raw_v = 0, nrm[3] = {};
++};
++std::unordered_map<const uint32_t *, LmEntry> g_lm_map;
++
++/* A LIST'S WORDS AS A NUMBER, not a copy compared word for word: the memo
++   compared ~16,000 words a course frame against copies of every list (~0.5 MB
++   of heap), reading both from memory each frame, which on an Old 3DS (16 KB
++   of data cache, no L2) is two cache misses a line. Three 32-bit lanes:
++   FNV-1a over the even words and over the odd ones (two multiplies that do
++   not wait on each other), and a rotate-add over every word. Each lane's
++   step is a bijection of its state, so a list that differs in one word
++   differs in its sum. */
++inline uint64_t lm_sum(const uint32_t *src, int n) {
++    uint32_t a0 = 2166136261u, a1 = 0x811C9DC5u ^ 0x5bd1e995u, b = 0x9E3779B9u ^ (uint32_t)n;
++    int i = 0;
++    for (; i + 1 < n; i += 2) {
++        const uint32_t w0 = src[i], w1 = src[i + 1];
++        a0 = (a0 ^ w0) * 16777619u;
++        a1 = (a1 ^ w1) * 16777619u;
++        b = ((b << 5) | (b >> 27)) + w0;
++        b = ((b << 5) | (b >> 27)) + w1;
++    }
++    if (i < n) {
++        a0 = (a0 ^ src[i]) * 16777619u;
++        b = ((b << 5) | (b >> 27)) + src[i];
++    }
++    return (uint64_t)(a0 ^ ((a1 << 16) | (a1 >> 16))) << 32 | (b ^ a1 ^ (a0 >> 15));
++}
++
++inline void lm_put_words(std::vector<uint32_t> &k, const void *p, size_t bytes) {
++    const uint32_t *w = static_cast<const uint32_t *>(p);
++    k.insert(k.end(), w, w + bytes / 4);
++}
++
++/* The entry state a list of `reads` (restoring `slots`) depends on, as its
++   words: compared whole, not hashed (a word-wise hash let two lightings that
++   differ only in sign bits, which cancel in pairs, look the same). */
++void lm_key(uint32_t reads, uint32_t slots, std::vector<uint32_t> &k) {
++    k.clear();
++    if (reads & LM_R_COLOR) lm_put_words(k, &g.color, 4);
++    if (reads & LM_R_UV) { lm_put_words(k, &g.u, 4); lm_put_words(k, &g.v, 4); }
++    if (reads & LM_R_VXYZ) {
++        const int32_t xyz[3] = {g.vx, g.vy, g.vz};
++        lm_put_words(k, xyz, sizeof xyz);
++    }
++    const uint32_t texgen = (g_teximage >> 30) & 3;
++    if (reads & (LM_R_TEXC | LM_R_LIGHT)) {
++        lm_put_words(k, &texgen, 4);
++        if ((texgen == 1 && (reads & LM_R_TEXC)) || (texgen == 2 && (reads & LM_R_LIGHT)))
++            lm_put_words(k, g.tex.m, sizeof g.tex.m);
++    }
++    if (slots) lm_put_words(k, &g.mode, sizeof g.mode);
++    if (reads & LM_R_LIGHT) {
++        if (texgen == 2) { lm_put_words(k, &g.raw_u, 4); lm_put_words(k, &g.raw_v, 4); }
++        lm_put_words(k, g.vec.m, sizeof(float) * 12);
++        for (uint32_t m = slots; m; m &= m - 1)
++            lm_put_words(k, g.vec_stack[__builtin_ctz(m)].m, sizeof(float) * 12);
++        lm_put_words(k, g.emission, sizeof g.emission);
++        lm_put_words(k, g.diffuse, sizeof g.diffuse);
++        lm_put_words(k, g.ambient, sizeof g.ambient);
++        const uint32_t lmask = (g.poly_attr & 0xFu) | g.light_mask;
++        lm_put_words(k, &lmask, 4);
++        for (int i = 0; i < 4; ++i)
++            if ((lmask >> i) & 1) lm_put_words(k, &g.lights[i], sizeof g.lights[i]);
++    }
++}
++
++/* A list being kept: it may come in chunks (func_0205a290 sends 0x1D8 bytes
++   at a time, the next chunk when the FIFO asks), so the keeping opens at its
++   first and closes after its last; anything else reaching the engine between
++   them ends it unkept. */
++struct LmOpen {
++    LmEntry *e;                       // nullptr: none open
++    const uint32_t *next, *end;       // where the next chunk starts; the list's end
++    uint32_t vbase, ibase;
++    size_t mtx_n;
++    // the entry state a key can hold (what the list reads is known only
++    // after it ran)
++    uint32_t color;
++    float u, v, raw_u, raw_v;
++    int16_t vx, vy, vz;
++    Mat vec;
++};
++LmOpen g_lm_open;
++
++void lm_cap_begin(LmEntry &e, const uint32_t *src, int n, uint64_t sum) {
++    const Rec &R = g_rec;
++    LmOpen &o = g_lm_open;
++    o.e = &e;
++    o.next = src;
++    o.end = src + n;
++    o.vbase = (uint32_t)R.v.size();
++    o.ibase = (uint32_t)R.idx.size();
++    o.mtx_n = R.mtx.size();
++    o.color = g.color;
++    o.u = g.u; o.v = g.v; o.raw_u = g.raw_u; o.raw_v = g.raw_v;
++    o.vx = g.vx; o.vy = g.vy; o.vz = g.vz;
++    o.vec = g.vec;
++    {
++        std::vector<LmLive> live;
++        live.swap(g_lm.live);
++        live.clear();
++        g_lm = LmCap{};
++        g_lm.live.swap(live);
++    }
++    g_lm.bad_cmd = -1;
++    g_lm.on = 1;
++    e.n = (uint32_t)n;
++    e.sum = sum;
++    e.ok = 0;
++    ++e.tries;
++}
++
++void lm_cap_abort() {
++    g_lm.on = 0;
++    g_lm_open.e = nullptr;
++}
++
++void lm_frame_reset() {
++    lm_cap_abort();
++    g_lm_pend = g_lm_skip_lo = g_lm_skip_hi = nullptr;
++}
++
++// The list ran whole: keep it if it is one the memo replays.
++void lm_cap_end() {
++    LmOpen &o = g_lm_open;
++    LmEntry &e = *o.e;
++    g_lm.on = 0;
++    o.e = nullptr;
++    Rec &R = g_rec;
++    const uint32_t vbase = o.vbase, ibase = o.ibase;
++    if (g_lm.bad || !R.on || g_queued || g_have) {
++        ++g_lm_why[g_lm.bad ? (g_lm.prim_known ? LMW_CMD : LMW_EARLY) : LMW_IDS];
++        if (g_lm.bad_cmd >= 0) ++g_lm_why_cmd[g_lm.bad_cmd];
++        return;
++    }
++    // the segments; a segment's vertices all on one id, the live one at its
++    // first vertex or one made there (so a replay makes it the same way)
++    e.relit = g_lm.has_normal && !g_lm.texgen2;
++    e.live_cmd.clear();
++    e.live.clear();
++    e.seg_v.assign(1, 0);
++    e.seg_t.assign(1, 0);
++    for (const LmLive &l : g_lm.live) {
++        if (l.cmd != 0x14 && !e.relit) continue;
++        e.live_cmd.push_back(l.cmd);
++        e.live.push_back(l.param);
++        e.seg_v.push_back(l.v - vbase);
++        e.seg_t.push_back(l.t - ibase);
++    }
++    e.seg_v.push_back((uint32_t)R.v.size() - vbase);
++    e.seg_t.push_back((uint32_t)R.idx.size() - ibase);
++    e.slots = g_lm.slots;
++    size_t ids = o.mtx_n;
++    for (uint32_t k = 0; k + 1 < e.seg_v.size(); ++k) {
++        const uint32_t v0 = vbase + e.seg_v[k], v1 = vbase + e.seg_v[k + 1];
++        if (v0 == v1) continue;
++        const uint32_t id = rec_id(R.v[v0]);
++        if (id == ids) ++ids;   // made at this segment's first vertex
++        else if (!ids || id != ids - 1) { ++g_lm_why[LMW_IDS]; return; }   // not the live one
++        for (uint32_t x = v0; x < v1; ++x)
++            if (rec_id(R.v[x]) != id) { ++g_lm_why[LMW_IDS]; return; }
++    }
++    if (ids != R.mtx.size()) { ++g_lm_why[LMW_IDS]; return; }
++    for (uint32_t k = ibase; k < R.idx.size(); ++k)
++        if (R.idx[k] < vbase) return;
++    for (uint32_t x : R.strip)
++        if (x < vbase) return;
++    e.v.assign(R.v.begin() + vbase, R.v.end());
++    e.tri.resize(R.idx.size() - ibase);
++    for (size_t k = 0; k < e.tri.size(); ++k) e.tri[k] = (uint16_t)(R.idx[ibase + k] - vbase);
++    e.strip.resize(R.strip.size());
++    for (size_t k = 0; k < e.strip.size(); ++k) e.strip[k] = R.strip[k] - vbase;
++    e.strip_base = R.strip_base - vbase;
++    std::memcpy(e.cmd_n, g_lm.cmd_n, sizeof e.cmd_n);
++    e.reads = g_lm.reads;
++    e.writes = g_lm.writes;
++    if (e.relit) {
++        // exec counts them at a replay, and they make the colour from this
++        // frame's state: no colour or lighting in the key
++        e.cmd_n[1] = e.cmd_n[2] = 0;   // kLmCmds: COLOR, NORMAL
++        e.reads &= ~(uint32_t)(LM_R_COLOR | LM_R_LIGHT);
++    }
++    e.vx = g.vx; e.vy = g.vy; e.vz = g.vz;
++    e.prim = g.prim;
++    e.normal_live = g.normal_live;
++    e.parity = g.strip_parity;
++    e.color = g.color;
++    e.u = g.u; e.v_ = g.v; e.raw_u = g.raw_u; e.raw_v = g.raw_v;
++    std::memcpy(e.nrm, g.nrm, sizeof e.nrm);
++    // the key, from the entry state put back for the moment
++    g.color = o.color; g.u = o.u; g.v = o.v; g.raw_u = o.raw_u; g.raw_v = o.raw_v;
++    g.vx = o.vx; g.vy = o.vy; g.vz = o.vz;
++    const Mat vec_x = g.vec;   // its MTX_RESTOREs moved it
++    g.vec = o.vec;
++    lm_key(e.reads, e.slots, e.key);
++    g.color = e.color; g.u = e.u; g.v = e.v_; g.raw_u = e.raw_u; g.raw_v = e.raw_v;
++    g.vx = e.vx; g.vy = e.vy; g.vz = e.vz;
++    g.vec = vec_x;
++    e.ok = 1;
++}
++
++// What the kept list leaves in the engine's state (lm_replay's tail).
++void lm_replay_state(const LmEntry &e) {
++    if (e.writes & LM_W_VXYZ) { g.vx = e.vx; g.vy = e.vy; g.vz = e.vz; }
++    if (e.writes & LM_W_PRIM) {
++        g.prim = e.prim;
++        g.strip.clear();
++        g.strip_raw.clear();
++    }
++    if (e.writes & LM_W_PARITY) g.strip_parity = e.parity;
++    if (!e.relit) {   // a relit list's COLORs and NORMALs ran
++        if (e.writes & (LM_W_COLOR | LM_W_NRM)) { g.color = e.color; g.normal_live = e.normal_live; }
++        if (e.writes & LM_W_NRM) std::memcpy(g.nrm, e.nrm, sizeof e.nrm);
++    }
++    if (e.writes & LM_W_UV) { g.u = e.u; g.v = e.v_; }
++    if (e.writes & LM_W_RAW) { g.raw_u = e.raw_u; g.raw_v = e.raw_v; }
++    for (int s = 0; s < LM_NCMD; ++s) g_cmd_n[kLmCmds[s]] += e.cmd_n[s];
++}
++
++// A dry frame's replay (gx_frame_dry): the live commands (MTX_RESTORE, a relit
++// list's COLORs and NORMALs) run, as they change what later commands and the
++// game's reads see; the vertices and triangles stay out of the record.
++void lm_replay_dry(const LmEntry &e) {
++    for (size_t k = 1; k + 1 < e.seg_v.size(); ++k) exec(e.live_cmd[k - 1], &e.live[k - 1], 1);
++    lm_replay_state(e);
++}
++
++/* A RELIT LIST'S NORMALS, LIT ONCE A REPLAY PER STACK SLOT AND WORD. A
++   skinned model sends a NORMAL before nearly every vertex, and a vertex a
++   strip shares sends its word again under the same bone: Memory Match's
++   Luigi, 2,000 NORMALs a frame in 8 lists, repeats 63% of them within the
++   list (a matrix that moves every frame repeats none across frames). Inside
++   one replay the only commands that run are MTX_RESTORE, COLOR and NORMAL
++   (lm_note), so the direction matrix is the stack slot the last MTX_RESTORE
++   named (or the one the list came in with, slot 32), the stack and the
++   lighting hold still, and the same word under the same slot lights to the
++   same bits: what normal_light leaves (the colour, the normal) is kept and
++   put back. Not under normal-source texgen (a NORMAL moves the texcoord;
++   lm_cap_end does not make those lists relit, and a replay checks again).
++   A generation a replay, so the table is never cleared. */
++struct LmLit {
++    uint32_t gen, w, slot, color;
++    float nrm[3];
++};
++LmLit g_lm_lit[512];
++uint32_t g_lm_lit_gen;
++void lm_lit(uint32_t w, uint32_t slot) {
++    uint32_t h = ((w ^ (slot << 27)) * 2654435761u) >> 23;
++    for (int probe = 0; probe < 8; ++probe, h = (h + 1) & 511) {
++        LmLit &x = g_lm_lit[h];
++        if (x.gen != g_lm_lit_gen) {   // free: light it and keep it
++            normal_light(w, g.vec);
++            x.gen = g_lm_lit_gen;
++            x.w = w;
++            x.slot = slot;
++            x.color = g.color;
++            std::memcpy(x.nrm, g.nrm, sizeof x.nrm);
++            return;
++        }
++        if (x.w == w && x.slot == slot) {
++            g.color = x.color;
++            std::memcpy(g.nrm, x.nrm, sizeof g.nrm);
++            g.normal_live = 1;
++            return;
++        }
++    }
++    normal_light(w, g.vec);   // a full neighbourhood: lit, not kept
++}
++
++// The kept list into the record (lm_capture's notes on what is live).
++void lm_replay(const LmEntry &e) {
++    Rec &R = g_rec;
++    const uint32_t vbase = (uint32_t)R.v.size();
++    R.v.reserve(vbase + e.v.size());
++    // exec's NORMAL is normal_light and its counts here (lm_start refused a
++    // dry frame's NORMALs, SM64DS_MAT_LOG and the smoother)
++    const bool lit = e.relit && ((g_teximage >> 30) & 3) != 2;
++    if (lit && ++g_lm_lit_gen == 0) {
++        std::memset(g_lm_lit, 0, sizeof g_lm_lit);
++        g_lm_lit_gen = 1;
++    }
++    uint32_t slot = 32;
++    for (size_t k = 0; k + 1 < e.seg_v.size(); ++k) {
++        // MTX_RESTORE with this frame's matrices; COLOR or NORMAL with its lighting
++        if (k) {
++            const uint8_t c = e.live_cmd[k - 1];
++            const uint32_t w = e.live[k - 1];
++            if (c == 0x21 && lit) {
++                ++g_cmd_n[0x21];
++                g_nrm_pend = g_nrm_kept = false;
++                lm_lit(w, slot);
++            } else {
++                if (c == 0x14) slot = w & 31;
++                exec(c, &e.live[k - 1], 1);
++            }
++        }
++        const uint32_t v0 = e.seg_v[k], v1 = e.seg_v[k + 1];
++        if (v0 != v1) {
++            // vertex(): the segment's first vertex's matrix id
++            const bool new_id = g_s5_mtx_dirty;
++            if (new_id) { ++g_s5_frame[S5_MTX]; g_s5_mtx_dirty = false; }
++            g_s5_frame[S5_VERTS] += v1 - v0;
++            if ((new_id || R.mtx.empty()) && !rec_new_id()) goto state;   // the record stopped
++            R.geom = 1;
++            const uint16_t id =
++                (uint16_t)((R.mtx.size() - 1) | (R.mtx.back().persp ? 0x8000u : 0u));
++            // copied in one by one into the room reserved above (a resize
++            // first zeroed every one; a range insert costs more than the
++            // copy for a skinned list's one vertex a segment)
++            const RecVtx *in = e.v.data() + v0, *end = e.v.data() + v1;
++            if (e.relit) {
++                const uint32_t color = g.color;
++                for (; in != end; ++in) {
++                    RecVtx t = *in;
++                    t.id = id;
++                    t.color = color;
++                    R.v.push_back(t);
++                }
++            } else {
++                for (; in != end; ++in) {
++                    RecVtx t = *in;
++                    t.id = id;
++                    R.v.push_back(t);
++                }
++            }
++            if (g_rec_id_stats) {
++                RecMtx &m = R.mtx.back();
++                for (uint32_t x = v0; x < v1; ++x) rec_id_stat(m, e.v[x].x, e.v[x].y, e.v[x].z);
++            }
++        }
++        // the segment's triangles: the first by rec_lean_tri (a run may
++        // begin there: a state change before the list), the rest into that
++        // run at once -- rec_lean_tri's own steps, a call and three
++        // push_backs a triangle less
++        const uint32_t t0 = e.seg_t[k], t1 = e.seg_t[k + 1];
++        if (t0 < t1) {
++            rec_lean_tri(vbase + e.tri[t0], vbase + e.tri[t0 + 1], vbase + e.tri[t0 + 2]);
++            if (t0 + 3 < t1 && !R.runs.empty()) {
++                const uint32_t ntri = (t1 - t0) / 3 - 1;
++                g_s5_frame[S5_TRIS] += ntri;
++                RecRun &run = R.runs.back();
++                uint32_t lo = run.id_lo, hi = run.id_hi;
++                bool ortho = false;
++                const size_t at = R.idx.size();
++                R.idx.resize(at + (size_t)ntri * 3);
++                uint16_t *out = R.idx.data() + at;
++                for (uint32_t t = t0 + 3; t < t1; t += 3) {
++                    uint32_t last = 0;
++                    for (int c = 0; c < 3; ++c) {
++                        const uint32_t x = vbase + e.tri[t + c];
++                        const uint32_t d = rec_id(R.v[x]);
++                        if (d < lo) lo = d;
++                        if (d > hi) hi = d;
++                        if (x > last) last = x;
++                        *out++ = (uint16_t)x;
++                    }
++                    if (!(R.v[last].id & 0x8000u)) ortho = true;
++                }
++                run.id_lo = (uint16_t)lo;
++                run.id_hi = (uint16_t)hi;
++                if (ortho) g_frame_ortho = true;
++            }
++        }
++    }
++    if (!e.v.empty()) R.strip_base = vbase + e.strip_base;
++    if (e.writes & (LM_W_PRIM | LM_W_VXYZ)) {
++        R.strip.resize(e.strip.size());
++        for (size_t k = 0; k < e.strip.size(); ++k) R.strip[k] = vbase + e.strip[k];
++    }
++state:
++    lm_replay_state(e);
++}
++
++// Mode 2: everything the two ways may touch, taken and put back.
++struct LmSnap {
++    size_t nv, ni, nr, nm;
++    RecRun last_run;
++    RecMtx last_mtx;
++    std::vector<uint32_t> strip;
++    uint32_t strip_base;
++    int geom, on, bad;
++    int16_t vx, vy, vz;
++    int prim, normal_live, parity;
++    size_t gstrip, gstrip_raw;
++    uint32_t color;
++    float u, v, raw_u, raw_v, nrm[3];
++    unsigned s5[S5_N];
++    bool mtx_dirty, state_dirty, ortho;
++    uint32_t cmd_n[256];
++    Mat pos, vec;                 // a replay's MTX_RESTOREs set them
++    unsigned restore_mode[4];
++};
++void lm_take(LmSnap &s) {
++    Rec &R = g_rec;
++    s.pos = g.pos; s.vec = g.vec;
++    std::memcpy(s.restore_mode, g_mtx_restore_mode, sizeof s.restore_mode);
++    s.nv = R.v.size(); s.ni = R.idx.size(); s.nr = R.runs.size(); s.nm = R.mtx.size();
++    if (s.nr) s.last_run = R.runs.back();
++    if (s.nm) s.last_mtx = R.mtx.back();
++    s.strip = R.strip;
++    s.strip_base = R.strip_base;
++    s.geom = R.geom; s.on = R.on; s.bad = R.bad;
++    s.vx = g.vx; s.vy = g.vy; s.vz = g.vz;
++    s.prim = g.prim; s.normal_live = g.normal_live; s.parity = g.strip_parity;
++    s.gstrip = g.strip.size(); s.gstrip_raw = g.strip_raw.size();
++    s.color = g.color;
++    s.u = g.u; s.v = g.v; s.raw_u = g.raw_u; s.raw_v = g.raw_v;
++    std::memcpy(s.nrm, g.nrm, sizeof s.nrm);
++    std::memcpy(s.s5, g_s5_frame, sizeof s.s5);
++    s.mtx_dirty = g_s5_mtx_dirty; s.state_dirty = g_s5_state_dirty; s.ortho = g_frame_ortho;
++    std::memcpy(s.cmd_n, g_cmd_n, sizeof s.cmd_n);
++}
++void lm_put(const LmSnap &s) {
++    Rec &R = g_rec;
++    g.pos = s.pos; g.vec = s.vec;
++    std::memcpy(g_mtx_restore_mode, s.restore_mode, sizeof s.restore_mode);
++    R.v.resize(s.nv); R.idx.resize(s.ni); R.runs.resize(s.nr); R.mtx.resize(s.nm);
++    if (s.nr) R.runs.back() = s.last_run;
++    if (s.nm) R.mtx.back() = s.last_mtx;
++    R.strip = s.strip;
++    R.strip_base = s.strip_base;
++    R.geom = s.geom; R.on = s.on; R.bad = s.bad;
++    g.vx = s.vx; g.vy = s.vy; g.vz = s.vz;
++    g.prim = s.prim; g.normal_live = s.normal_live; g.strip_parity = s.parity;
++    g.color = s.color;
++    g.u = s.u; g.v = s.v; g.raw_u = s.raw_u; g.raw_v = s.raw_v;
++    std::memcpy(g.nrm, s.nrm, sizeof s.nrm);
++    std::memcpy(g_s5_frame, s.s5, sizeof s.s5);
++    g_s5_mtx_dirty = s.mtx_dirty; g_s5_state_dirty = s.state_dirty; g_frame_ortho = s.ortho;
++    std::memcpy(g_cmd_n, s.cmd_n, sizeof s.cmd_n);
++}
++// What a way left past `from` (the record's new rows and the live fields).
++struct LmOut {
++    LmSnap s;
++    std::vector<RecVtx> v;
++    std::vector<uint16_t> idx;
++    std::vector<RecRun> runs;
++    std::vector<RecMtx> mtx;
++};
++void lm_out(LmOut &o, const LmSnap &from) {
++    Rec &R = g_rec;
++    lm_take(o.s);
++    o.v.assign(R.v.begin() + from.nv, R.v.end());
++    o.idx.assign(R.idx.begin() + from.ni, R.idx.end());
++    o.runs.assign(R.runs.begin() + (from.nr ? from.nr - 1 : 0), R.runs.end());
++    o.mtx.assign(R.mtx.begin() + (from.nm ? from.nm - 1 : 0), R.mtx.end());
++}
++template <class T> bool lm_same(const std::vector<T> &a, const std::vector<T> &b) {
++    return a.size() == b.size() && (a.empty() || !std::memcmp(a.data(), b.data(), a.size() * sizeof(T)));
++}
++void lm_verify(const LmEntry &e, const uint32_t *src, int n) {
++    static LmSnap pre;
++    static LmOut a, b;
++    lm_take(pre);
++    lm_replay(e);
++    lm_out(a, pre);
++    lm_put(pre);
++    fifo_run(src, n);
++    lm_out(b, pre);
++    const char *what = nullptr;
++    if (!lm_same(a.v, b.v)) what = "vertices";
++    else if (!lm_same(a.idx, b.idx)) what = "triangles";
++    else if (!lm_same(a.runs, b.runs)) what = "runs";
++    else if (!lm_same(a.mtx, b.mtx)) what = "matrix ids";
++    else if (a.s.strip != b.s.strip || a.s.strip_base != b.s.strip_base || a.s.geom != b.s.geom ||
++             a.s.on != b.s.on)
++        what = "strip";
++    else if (a.s.vx != b.s.vx || a.s.vy != b.s.vy || a.s.vz != b.s.vz || a.s.prim != b.s.prim ||
++             a.s.normal_live != b.s.normal_live || a.s.parity != b.s.parity ||
++             a.s.gstrip != b.s.gstrip || a.s.gstrip_raw != b.s.gstrip_raw ||
++             a.s.color != b.s.color || std::memcmp(&a.s.u, &b.s.u, sizeof(float) * 7))
++        what = "state";
++    else if (std::memcmp(a.s.s5, b.s.s5, sizeof a.s.s5) || a.s.mtx_dirty != b.s.mtx_dirty ||
++             a.s.state_dirty != b.s.state_dirty || a.s.ortho != b.s.ortho)
++        what = "counters";
++    else if (std::memcmp(a.s.cmd_n, b.s.cmd_n, sizeof a.s.cmd_n) ||
++             std::memcmp(a.s.restore_mode, b.s.restore_mode, sizeof a.s.restore_mode))
++        what = "census";
++    else if (std::memcmp(&a.s.pos, &b.s.pos, sizeof(Mat)) || std::memcmp(&a.s.vec, &b.s.vec, sizeof(Mat)))
++        what = "matrices";
++    if (what && g_lm_bad_verify++ < 20) {
++        std::printf("[lmemo] MISMATCH (%s): list %p, %d words, %u vertices; reads %x writes %x "
++                    "slots %x live %u; words", what, static_cast<const void *>(src), n,
++                    (unsigned)e.v.size(), (unsigned)e.reads, (unsigned)e.writes,
++                    (unsigned)e.slots, (unsigned)e.live.size());
++        for (int k = 0; k < n && k < 12; ++k) std::printf(" %08x", (unsigned)src[k]);
++        std::printf("\n");
++        for (size_t k = 0; k < a.v.size() && k < b.v.size(); ++k)
++            if (std::memcmp(&a.v[k], &b.v[k], sizeof a.v[k])) {
++                const RecVtx &x = a.v[k], &y = b.v[k];
++                std::printf("[lmemo]   vertex %u of %u/%u: replay %d,%d,%d id %04x c %08x uv %g,%g;"
++                            " decode %d,%d,%d id %04x c %08x uv %g,%g\n",
++                            (unsigned)k, (unsigned)a.v.size(), (unsigned)b.v.size(), x.x, x.y,
++                            x.z, x.id, (unsigned)x.color, x.u, x.v, y.x, y.y, y.z, y.id,
++                            (unsigned)y.color, y.u, y.v);
++                break;
++            }
++    }
++}
++
++// gx_write_fifo_n's way in, at a list's first chunk (`n` the WHOLE list's
++// words): 1 when the list was put into the record here (its chunks are not to
++// run), 0 when the chunk is to run (a keeping may have opened).
++int lm_start(const uint32_t *src, int n) {
++    const Rec &R = g_rec;
++    if (n < 16) { ++g_lm_why[LMW_SHORT]; return 0; }
++    if (!R.on || !R.lean) { ++g_lm_why[LMW_NOREC]; return 0; }
++    if (g_queued || g_have) { ++g_lm_why[LMW_MIDCMD]; return 0; }
++    if (g_ip_rec || g_ip_replaying || g_ip_armed || smooth_lvl() > 0 || mat_log()) {
++        ++g_lm_why[LMW_OTHER];
++        return 0;
++    }
++    if (g_nrm_pend) nrm_resolve();   // the key may read what it leaves
++    ++g_lm_lists;
++    if (g_lm_map.size() > 4096) g_lm_map.clear();
++    LmEntry &e = g_lm_map[src];
++    const uint64_t sum = lm_sum(src, n);
++    const bool same = e.n == (uint32_t)n && e.sum == sum;
++    if (same && e.ok) {
++        static std::vector<uint32_t> key;
++        lm_key(e.reads, e.slots, key);
++        if (key == e.key) {
++            e.misses = 0;
++            ++g_lm_hits;
++            g_lm_words_hit += (uint32_t)n;
++            if (g_lm_dry) lm_replay_dry(e);
++            else if (g_lm_mode == 2) lm_verify(e, src, n);
++            else lm_replay(e);
++            return 1;
++        }
++        // a key that keeps changing (a lit model turning) is kept again only
++        // now and then: keeping costs more than the ordinary run
++        ++g_lm_why[LMW_KEY];
++        if (e.misses >= 3 && (++e.skip & 15)) return 0;
++        if (e.misses < 255) ++e.misses;
++    }
++    if (same && !e.ok && e.tries >= 2) { ++g_lm_why[LMW_SKIP]; return 0; }   // not a list it replays
++    if (g_lm_dry) return 0;   // a dry frame keeps nothing: it makes no vertices
++    ++g_lm_why[LMW_KEEP];
++    if (!same) e.tries = 0;
++    lm_cap_begin(e, src, n, sum);
++    return 0;
++}
++
++}  // namespace
++
++void gx_list_memo(int mode) {
++    g_lm_mode = mode;
++    g_lm_map.clear();
++}
++
++void gx_frame_dry(int on) {
++    if (g_nrm_pend) nrm_resolve();
++    g_lm_dry = on ? 1 : 0;
++}
++
++void gx_list_memo_report() {
++    static const char *const names[LMW_N] = {"short", "no-record", "mid-command", "other",
++                                             "command", "ids", "vertex-first", "key", "skipped",
++                                             "kept"};
++    std::printf("[lmemo] not replayed:");
++    for (int i = 0; i < LMW_N; ++i) std::printf(" %s %u", names[i], g_lm_why[i]);
++    std::printf("; commands:");
++    for (int c = 0; c < 256; ++c)
++        if (g_lm_why_cmd[c]) std::printf(" %02x:%u", c, g_lm_why_cmd[c]);
++    std::printf("\n");
++    std::memset(g_lm_why, 0, sizeof g_lm_why);
++    std::memset(g_lm_why_cmd, 0, sizeof g_lm_why_cmd);
++}
++
++void gx_list_memo_stats(uint32_t &lists, uint32_t &hits, uint32_t &words_hit, uint32_t &bad,
++                        bool take) {
++    lists = g_lm_lists; hits = g_lm_hits; words_hit = g_lm_words_hit; bad = g_lm_bad_verify;
++    if (take) g_lm_lists = g_lm_hits = g_lm_words_hit = 0;
++}
++
++// A run of words pushed at 0x4000400 (a display list copied or DMA'd to the
++// FIFO, runtime.cpp): gx_write_fifo word by word without a call per word, and
++// a command whose parameters all sit in the run executes straight off it
++// instead of through g_params. The same commands, the same order.
++void gx_write_fifo_n(const uint32_t *src, int n)
++{
++    if (n <= 0) return;
++    g_fifo_n += (uint32_t)n;
++    if (g_stream_hash_on) {
++        uint32_t h = g_stream_hash;
++        for (int i = 0; i < n; ++i) h = (h ^ src[i]) * 16777619u;
++        g_stream_hash = h;
++    }
++    if (g_lm_mode) {
++        // a replayed list's later chunks: already in the record
++        if (src >= g_lm_skip_lo && src + n <= g_lm_skip_hi) return;
++        g_lm_skip_lo = g_lm_skip_hi = nullptr;
++        if (g_lm_open.e && src != g_lm_open.next) lm_cap_abort();
++        if (!g_lm_open.e) {
++            // the whole list when func_0205a358 named it (gx_list_begin)
++            const int whole = src == g_lm_pend && g_lm_pend_n >= n ? g_lm_pend_n : n;
++            g_lm_pend = nullptr;
++            if (lm_start(src, whole)) {
++                if (whole > n) { g_lm_skip_lo = src + n; g_lm_skip_hi = src + whole; }
++                return;
++            }
++        }
++    }
++    fifo_run(src, n);
++    if (g_lm_open.e) {
++        g_lm_open.next = src + n;
++        if (g_lm_open.next == g_lm_open.end) lm_cap_end();
++    }
++}
++
++void gx_list_begin(const uint32_t *src, int words) {
++    g_lm_pend = src;
++    g_lm_pend_n = words;
++}
++
++namespace {
++void fifo_run(const uint32_t *src, int n)
++{
++    const uint8_t *const pc = g_param_counts.n;
++    int i = 0;
++    while (i < n) {
++        if (g_queued != 0 && g_have == 0) {
++            // the command at g_qpos takes parameters (feed runs the
++            // parameterless ones as soon as they come up)
++            const uint8_t cmd = g_queue[g_qpos];
++            const int np = pc[cmd];
++            if (n - i >= np) {
++                exec(cmd, src + i, np);
++                i += np;
++                ++g_qpos;
++                while (g_qpos < g_queued && pc[g_queue[g_qpos]] == 0) {
++                    exec(g_queue[g_qpos], nullptr, 0);
++                    ++g_qpos;
++                }
++                if (g_qpos >= g_queued) g_queued = 0;
++                continue;
++            }
++        }
++        feed(src[i++]);
++    }
++}
++}  // namespace
++
+ uint32_t gx_stream_hash_reset()
+ {
+     const uint32_t h = g_stream_hash;
+@@ -2861,8 +4280,9 @@ void gx_swap_counts(uint32_t &requested, uint32_t &applied,
+ }
+ 
+ void gx_write_port(uint32_t addr, uint32_t value) {
++    if (g_lm.on) lm_cap_abort();
+     ++g_port_n;
+-    gx_stream_note(addr ^ value);
++    if (g_stream_hash_on) gx_stream_note(addr ^ value);
+     const uint8_t cmd = static_cast<uint8_t>((addr - 0x04000400u) >> 2);
+     const int need = param_count(cmd);
+     if (need <= 1) {
+@@ -3027,6 +4447,16 @@ static void smooth_trihash_frame() {
+ }
+ 
+ void gx_reset() {
++    if (g_nrm_pend) nrm_resolve();   // a dry frame's last NORMAL (exec)
++    lm_frame_reset();
++    per_frame_answers_reset();
++    for (int i = 0; i < S5_N; ++i) {
++        g_s5_sum[i] += g_s5_frame[i];
++        if (g_s5_frame[i] > g_s5_max[i]) g_s5_max[i] = g_s5_frame[i];
++        g_s5_frame[i] = 0;
++    }
++    ++g_s5_frames;
++    g_s5_mtx_dirty = g_s5_state_dirty = true;
+     ++g_resets;
+     g_frame_ortho = false;
+     grid_stats_frame();
+@@ -3213,6 +4643,7 @@ void gx_reset() {
+     gxstat_publish();
+     /* run interp1: a frame's stream opens here, so its record does too. */
+     if (g_ip_armed && !g_ip_open) ip_rec_begin();
++    rec_frame_begin();   // and step 5's (SM64DS_GXREC)
+ }
+ 
+ void gx_debug_proj(float out[16]) {
+@@ -3238,15 +4669,238 @@ void gx_matrix_stack_levels(unsigned &pos_level, unsigned &proj_level) {
+ }
+ 
+ size_t gx_polygon_count() {
++    if (g_rec.lean && g_rec.on && !g_rec.listed)   // a lean frame: the record's
++        return g_rec.idx.size() / 3 + (size_t)g.grid_subtris;
+     return g.tris.size() + (size_t)g.grid_subtris;
+ }
+ 
++int gx_step5_counts(unsigned sum[4], unsigned max[4]) {
++    const int frames = (int)g_s5_frames;
++    for (int i = 0; i < S5_N; ++i) {
++        sum[i] = g_s5_sum[i];
++        max[i] = g_s5_max[i];
++        g_s5_sum[i] = g_s5_max[i] = 0;
++    }
++    g_s5_frames = 0;
++    return frames;
++}
++
+ const GxTriangle *gx_polygons(size_t &count) {
+     grids_materialize_w(2);     // a caller that reads the list gets the triangles
++    if (g_rec.lean && g_rec.on && !g_rec.listed) {
++        /* a lean frame (struct Rec): a copy made from the record so far, so a
++           probe's before/after counts and ranges read what the list would */
++        rec_materialise(g_rec.view);
++        count = g_rec.view.size();
++        return g_rec.view.empty() ? nullptr : g_rec.view.data();
++    }
+     count = g.tris.size();
+     return g.tris.empty() ? nullptr : g.tris.data();
+ }
+ 
++void gx_record_configure(int lean) {
++    g_rec_lean_cfg = lean ? 1 : 0;
++}
++
++void gx_record_id_stats(int on) {
++    g_rec_id_stats = on ? 1 : 0;
++}
++
++void gx_stream_hash_enable(int on) {
++    g_stream_hash_on = on ? 1 : 0;
++}
++
++void gx_record_to_list() {
++    rec_lean_list();
++}
++
++void gx_record_size(size_t &verts, size_t &tris) {
++    verts = g_rec.on ? g_rec.v.size() : 0;
++    tris = g_rec.on ? g_rec.idx.size() / 3 : 0;
++}
++
++const GxTriangle *gx_take_triangles(std::vector<GxTriangle> &into) {
++    const GxTriangle *had = g.tris.data();
++    into.swap(g.tris);
++    g.tris.clear();
++    return had;
++}
++
++/* THE RECORD FOR THE CARD (ntr/gx.h, GxRecord). Each id's matrix is the
++   chain project() and to_screen run, as one product: the raw 4.12 scale, the
++   position matrix, the projection, view_to_clip's widen (or the menu-wide
++   squeeze and zoom, under the id's own sprite bracket), and to_screen's
++   viewport map in homogeneous form (X w = x vp_w/2 + w (vp_w/2 + vp_x),
++   Y w = -y vp_h/2 + w (vp_h/2 + vp_y), Z w = z/2 + w/2). */
++/* What rec_pws reads of the frame's presentation, as it stood at the take
++   (gx_take_record), so a deferred record (gx_record_finish) is made from the
++   same numbers: menu_wide(), present_w / h and active_w / h as floats, the
++   menu zoom and shift, hor_widen(). */
++struct PwsFrame {
++    float mw, pw, ph, aw, ah, zoom, dy, widen;
++};
++static_assert(sizeof(PwsFrame) == sizeof(GxRecord::pend_frame), "pend_frame holds a PwsFrame");
++static PwsFrame pws_frame_now() {
++    const bool mw = menu_wide();
++    return {mw ? 1.0f : 0.0f, (float)present_w(), (float)present_h(), (float)active_w, (float)active_h,
++            g.mw_zoom, g.mw_dy, hor_widen()};
++}
++// gx_take_record's proj x W x S for one id's inputs: W the widen (Hor+ for a
++// perspective projection) or the menu-wide squeeze/zoom, S to_screen's
++// viewport map in homogeneous form.
++static Mat rec_pws(const RecMtx &m, const PwsFrame &f, bool persp) {
++    Mat W = Mat::identity();
++    if (f.mw != 0.0f) {
++        W.m[0] = f.pw / f.aw;
++        W.m[5] = f.ph / f.ah;
++        if (!m.sprite && (f.zoom != 1.0f || f.dy != 0.0f)) {
++            W.m[0] *= f.zoom;
++            W.m[5] *= f.zoom;
++            W.m[13] = f.dy;
++        }
++    } else if (persp) {
++        W.m[0] = f.widen;
++    }
++    Mat S{};
++    S.m[0] = m.vp[2] * 0.5f;
++    S.m[12] = m.vp[2] * 0.5f + m.vp[0];
++    S.m[5] = -m.vp[3] * 0.5f;
++    S.m[13] = m.vp[3] * 0.5f + m.vp[1];
++    S.m[10] = 0.5f;
++    S.m[14] = 0.5f;
++    S.m[15] = 1.0f;
++    return mul(mul(m.proj, W), S);
++}
++
++/* Each id's GxRecMatrix (and GxRecRaw when wanted) from its recorded
++   matrices and the frame's presentation `f`. */
++static void rec_make_mtx(GxRecord &into, const RecMtx *ms, size_t n, const PwsFrame &f) {
++    into.mtx.resize(n);
++    into.raw.resize(into.want_raw ? n : 0);
++    // proj x W x S is shared by every id with the same projection, viewport
++    // and menu-sprite bracket (nearly all of a frame's), so each id costs one
++    // product, pos x (proj W S), not three (the skinned title face has ~330
++    // ids a frame). The grouping moves the floats by rounding only.
++    const RecMtx *key = nullptr;
++    Mat pws;
++    bool persp = false;
++    for (size_t k = 0; k < n; ++k) {
++        const RecMtx &m = ms[k];
++        if (!key || std::memcmp(&m.proj, &key->proj, sizeof m.proj) != 0 ||
++            std::memcmp(m.vp, key->vp, sizeof m.vp) != 0 || m.sprite != key->sprite) {
++            key = &m;
++            persp = m.proj.m[3] != 0.0f || m.proj.m[7] != 0.0f || m.proj.m[11] != 0.0f;
++            pws = rec_pws(m, f, persp);
++        }
++        Mat t = mul(m.pos, pws);
++        if (into.want_raw) {
++            std::memcpy(into.raw[k].pos, m.pos.m, sizeof m.pos.m);
++            std::memcpy(into.raw[k].pws, pws.m, sizeof pws.m);
++            into.raw[k].src = m.src;
++            into.raw[k].shape = m.shape;
++            into.raw[k].stats = g_rec_id_stats ? 1 : 0;
++            into.raw[k].vhash = m.vhash;
++            into.raw[k].nverts = m.nv;
++            into.raw[k].first = m.first;
++            std::memcpy(into.raw[k].csum, m.cs, sizeof m.cs);
++        }
++        for (int i = 0; i < 12; ++i) t.m[i] *= FX12;   // rows 0-2: the raw coordinates' scale
++        std::memcpy(into.mtx[k].m, t.m, sizeof t.m);
++        into.mtx[k].persp = persp ? 1 : 0;
++    }
++}
++
++/* A deferred take's ids, swapped out of the recorder whole (a copy of the
++   title's ~490 was most of what deferring saved). One slot per GxRecord that
++   defers (the card's two job slots); a slot is touched only by its owner's
++   take and finish, which never overlap (the card takes into a job only once
++   its last present is done). */
++struct PendSlot {
++    const GxRecord *owner;
++    std::vector<RecMtx> v;
++};
++PendSlot g_pend[4];
++
++void gx_record_finish(GxRecord &into) {
++    if (into.pend_slot < 0) return;
++    PwsFrame f;
++    std::memcpy(&f, into.pend_frame, sizeof f);
++    const std::vector<RecMtx> &v = g_pend[into.pend_slot].v;
++    rec_make_mtx(into, v.data(), v.size(), f);
++    into.pend_slot = -1;
++}
++
++/* The recorder's runs as GxRecRuns, each with its count, for a record of
++   `ntri` triangles. */
++static void rec_runs_into(GxRecord &into, uint32_t ntri) {
++    const Rec &R = g_rec;
++    into.runs.resize(R.runs.size());
++    for (size_t r = 0; r < R.runs.size(); ++r) {
++        GxRecRun &o = into.runs[r];
++        o.st = R.runs[r].st;
++        o.first = R.runs[r].first;
++        o.id_lo = R.runs[r].id_lo;
++        o.id_hi = R.runs[r].id_hi;
++        o.count = (r + 1 < R.runs.size() ? R.runs[r + 1].first : ntri) - o.first;
++    }
++}
++
++int gx_copy_record(GxRecord &into) {
++    const Rec &R = g_rec;
++    into.runs.clear();
++    into.mtx.clear();
++    into.raw.clear();
++    into.pend_slot = -1;
++    if (!R.on) {
++        into.v.clear();
++        into.idx.clear();
++        return 0;
++    }
++    into.v.assign(R.v.begin(), R.v.end());
++    into.idx.assign(R.idx.begin(), R.idx.end());
++    rec_runs_into(into, (uint32_t)(into.idx.size() / 3));
++    rec_make_mtx(into, R.mtx.data(), R.mtx.size(), pws_frame_now());
++    return 1;
++}
++
++int gx_take_record(GxRecord &into, bool defer) {
++    Rec &R = g_rec;
++    into.runs.clear();
++    into.mtx.clear();
++    into.raw.clear();
++    into.pend_slot = -1;
++    if (!R.on) {
++        into.v.clear();
++        into.idx.clear();
++        return 0;
++    }
++    into.v.swap(R.v);
++    into.idx.swap(R.idx);
++    R.v.clear();
++    R.idx.clear();
++    rec_runs_into(into, (uint32_t)(into.idx.size() / 3));
++    const PwsFrame f = pws_frame_now();
++    int slot = -1;
++    if (defer && !into.want_raw)
++        for (int i = 0; i < 4 && slot < 0; ++i)
++            if (g_pend[i].owner == &into || !g_pend[i].owner) slot = i;
++    if (slot >= 0) {
++        // the matrices as recorded, for gx_record_finish; the slot's last
++        // ones (made) go back to the recorder as its buffer
++        g_pend[slot].owner = &into;
++        g_pend[slot].v.swap(R.mtx);
++        into.pend_slot = slot;
++        std::memcpy(into.pend_frame, &f, sizeof f);
++    } else {
++        rec_make_mtx(into, R.mtx.data(), R.mtx.size(), f);
++    }
++    R.runs.clear();
++    R.mtx.clear();
++    R.on = 0;
++    return 1;
++}
++
++
+ /* SM64DS_MAT_LOG=1: once, after the first full frame is assembled, the
+    LIGHTING side of the same picture -- every distinct POLYGON_ATTR, DIF_AMB
+    and SPE_EMI word that reached exec(), the light table the engine is
+@@ -3933,6 +5587,13 @@ MaskRow *g_cover;
+ MaskRow *g_stencil;
+ MaskRow *g_attrid;
+ MaskRow *g_tlattr;
++/* THE FOG FLAG, the DS attribute word's bit 15: 1 where the pixel is fogged
++   (see GxFog in ntr/gx.h). An opaque write sets it from its polygon, a
++   translucent one clears it unless its polygon has fog too, the clear sets
++   it from CLEAR_COLOR bit 15. Touched only on a frame with fog. */
++MaskRow *g_fogflag;
++GxFog g_fog;
++bool g_have_fog;
+ 
+ /* True once every buffer is there. A refusal is FATAL and says so: a renderer
+    with nowhere to put a depth value cannot draw a frame, and a program that
+@@ -3974,7 +5635,8 @@ bool raster_buffers(void)
+     g_stencil = (MaskRow *)std::calloc(SCREEN_H, sizeof(MaskRow));
+     g_attrid = (MaskRow *)std::calloc(SCREEN_H, sizeof(MaskRow));
+     g_tlattr = (MaskRow *)std::calloc(SCREEN_H, sizeof(MaskRow));
+-    if (g_depth && g_cover && g_stencil && g_attrid && g_tlattr) return true;
++    g_fogflag = (MaskRow *)std::calloc(SCREEN_H, sizeof(MaskRow));
++    if (g_depth && g_cover && g_stencil && g_attrid && g_tlattr && g_fogflag) return true;
+     std::fprintf(stderr,
+                  "FATAL: the 3D renderer could not get its %d x %d buffers "
+                  "(about %.1f MB). There is not enough memory to draw.\n",
+@@ -4105,6 +5767,106 @@ int gx_toon_table(float rgb[32 * 3])
+     return (d3 & 2u) ? 2 : 1;
+ }
+ 
++int gx_fog_state(GxFog *out)
++{
++    std::memset(out, 0, sizeof *out);
++    if (!io_ready()) return 0;
++    uint16_t d3 = *reinterpret_cast<const volatile uint16_t *>(0x04000060u);
++    /* SM64DS_FOG_FORCE=<shift>,<offset hex>: fog on whatever the stage set,
++       with that shift and offset (a test: the shipped levels fog only under
++       water). The table and colour are the ones Stage::RenderFog wrote. */
++    static int force_shift = -2, force_offset = 0;
++    if (force_shift == -2) {
++        const char *e = std::getenv("SM64DS_FOG_FORCE");
++        force_shift = -1;
++        if (e && *e) {
++            force_shift = std::atoi(e) & 15;
++            const char *c = std::strchr(e, ',');
++            force_offset = c ? (int)(std::strtoul(c + 1, nullptr, 16) & 0x7FFF) : 0;
++        }
++    }
++    if (force_shift >= 0) d3 = (uint16_t)((d3 & ~0x0F40u) | 0x80u | (force_shift << 8));
++    if (!(d3 & 0x80u)) return 0;
++    out->enabled = 1;
++    out->alpha_only = (d3 >> 6) & 1;
++    out->shift = (d3 >> 8) & 15;
++    const uint32_t fc = *reinterpret_cast<const volatile uint32_t *>(0x04000358u);
++    out->color_argb = 0xFF000000u | bgr555_to_argb(static_cast<uint16_t>(fc & 0x7FFF));
++    out->color_a = static_cast<int>((fc >> 16) & 31);
++    out->offset = force_shift >= 0
++                      ? force_offset
++                      : *reinterpret_cast<const volatile uint16_t *>(0x0400035Cu) & 0x7FFF;
++    const volatile uint8_t *tb = reinterpret_cast<const volatile uint8_t *>(0x04000360u);
++    for (int i = 0; i < 32; ++i) out->table[i] = static_cast<uint8_t>(tb[i] & 0x7F);
++    const uint32_t cc = *reinterpret_cast<const volatile uint32_t *>(0x04000350u);
++    out->rear_fog = static_cast<int>((cc >> 15) & 1);
++    out->rear_depth = *reinterpret_cast<const volatile uint16_t *>(0x04000354u) & 0x7FFF;
++    return 1;
++}
++
++/* melonDS SoftRenderer's fog lookup, in 15-bit depth units: its density table
++   is FOG_TABLE with entry 0 repeated in front and entry 31 behind, so entry n
++   is reached one step past FOG_OFFSET + (n * 0x400 >> shift). */
++int gx_fog_density(const GxFog &f, int depth15)
++{
++    const int rel = depth15 - f.offset;
++    int den;
++    if (rel < 0) {
++        den = f.table[0];
++    } else {
++        const int64_t pos = (static_cast<int64_t>(rel) << f.shift) - 0x400;
++        if (pos < 0) {
++            den = f.table[0];
++        } else {
++            const int64_t idx = pos >> 10;
++            if (idx >= 31) {
++                den = f.table[31];
++            } else {
++                const int frac = static_cast<int>(pos & 0x3FF);
++                den = (f.table[idx] * (0x400 - frac) + f.table[idx + 1] * frac) >> 10;
++            }
++        }
++    }
++    return den >= 127 ? 128 : den;
++}
++
++/* The fog, after both passes and before the edge smoothing: every flagged
++   pixel toward FOG_COLOR by its depth's density. The framebuffer carries no
++   3D alpha, so an alpha-only fog changes nothing here. */
++static void fog_pass(Framebuffer &fb, int cw, int ch)
++{
++    const GxFog &f = g_fog;
++    if (f.alpha_only) return;
++    const bool wd = g_wdepth;
++    const int fr = (int)((f.color_argb >> 16) & 0xFF), fg = (int)((f.color_argb >> 8) & 0xFF),
++              fbl = (int)(f.color_argb & 0xFF);
++    for (int y = 0; y < ch; ++y) {
++        const uint8_t *fl = g_fogflag[y];
++        const float *dr = g_depth[y];
++        uint32_t *row = fb.px[y];
++        for (int x = 0; x < cw; ++x) {
++            if (!fl[x]) continue;
++            const float d = dr[x];
++            int d15;
++            if (d >= 1e29f) {
++                d15 = f.rear_depth;
++            } else {
++                float v = wd ? (d < 0.0f ? -8.0f / d : 32767.0f) : d * 32767.0f;
++                d15 = v <= 0.0f ? 0 : v >= 32767.0f ? 32767 : (int)v;
++            }
++            const int den = gx_fog_density(f, d15);
++            if (!den) continue;
++            const uint32_t c = row[x];
++            const int r = (int)((c >> 16) & 0xFF), gg = (int)((c >> 8) & 0xFF),
++                      b = (int)(c & 0xFF);
++            row[x] = (c & 0xFF000000u) |
++                     (uint32_t)((fr * den + r * (128 - den)) >> 7) << 16 |
++                     (uint32_t)((fg * den + gg * (128 - den)) >> 7) << 8 |
++                     (uint32_t)((fbl * den + b * (128 - den)) >> 7);
++        }
++    }
++}
++
+ uint32_t gx_clear_argb()
+ {
+     static const int old = std::getenv("SM64DS_CLEAR_FILL_OLD") ? 1 : 0;
+@@ -4208,7 +5970,49 @@ void gx_card_settle_sink(uint32_t *dst3d, void (*done)(void))
+ }
+ void gx_card_note_behind() { g_cp_behind = 1; }
+ int gx_card_behind_seen() { return g_cp_active && g_cp_behind; }
++/* GX_OV_BLEND (gx.h): whether the host's card draws it, and whether this frame
++   wrote one */
++static int g_cp_blend_ok, g_cp_blend;
++void gx_card_set_blend_ok(int ok) { g_cp_blend_ok = ok ? 1 : 0; }
++int gx_card_blend_ok() { return g_cp_active && g_cp_blend_ok; }
++void gx_card_note_blend() { g_cp_blend = 1; }
++int gx_card_blend_seen() { return g_cp_active && g_cp_blend; }
+ int gx_card_pre_needed() { return g_cp_active && g_cp_pre_needed; }
++/* THE CAPTURE, DEFERRED (ntr/gx.h): the card writes it as it presents the
++   frame, off this thread. Held here until the frame is presented, so a frame
++   that is settled after all (gx_card_settle_because) takes it back first and
++   is captured the old way while its 3D is still on the card. */
++namespace {
++struct CapDefer {
++    uint16_t *dst;
++    int x, y, w, h;
++} g_cap_defer;
++int g_cap_deferred;   // this frame's capture was taken by the card
++int (*g_cap_fence)(unsigned seq, int wait);
++
++void cap_undefer() {
++    if (!g_cap_deferred) return;
++    g_cap_deferred = 0;
++    GxGpuFrame f;
++    std::memset(&f, 0, sizeof f);
++    f.settle = 2;
++    f.defer = -1;
++    g_gpu_opaque(&f);
++    const CapDefer &c = g_cap_defer;
++    const uint32_t *pic = gx_card_capture_picture();
++    if (!pic) return;   /* the card could not: the block keeps what it had */
++    for (int y = 0; y < c.h; ++y) {
++        const uint32_t *row = pic + (size_t)(c.y + y) * (size_t)SCREEN_W + c.x;
++        uint16_t *out = c.dst + (size_t)y * (size_t)c.w;
++        for (int x = 0; x < c.w; ++x) {
++            const uint32_t p = row[x];
++            out[x] = (uint16_t)(0x8000u | (((p >> 3) & 0x1Fu) << 10) |
++                                (((p >> 11) & 0x1Fu) << 5) | ((p >> 19) & 0x1Fu));
++        }
++    }
++}
++}  // namespace
++
+ void gx_card_retire(const Framebuffer *fb)
+ {
+     /* the tick is composited: nothing of it is held for a later settle */
+@@ -4251,10 +6055,13 @@ int gx_card_interp_clear(Framebuffer &fb)
+ 
+ static void clear_fill_impl(Framebuffer &fb, bool wipe)
+ {
+-    /* a new frame: nothing from the last one is held any more */
++    /* a new frame: nothing from the last one is held any more (a capture the
++       card took went with the frame it presented) */
+     g_cp_active = 0;
++    g_cap_deferred = 0;
+     g_cp_pending = 0;
+     g_cp_behind = 0;
++    g_cp_blend = 0;
+     g_cp_pre_needed = 0;
+     g_cp_sink = nullptr;
+     g_cp_sink_done = nullptr;
+@@ -4322,6 +6129,7 @@ static void clear_fill_classic(Framebuffer &fb)
+ void gx_set_menu_wide_cb(bool (*cb)(float *zoom, float *dy)) { g_menu_wide_cb = cb; }
+ void gx_menu_sprite(int on) {
+     g_menu_sprite = on;
++    g_s5_mtx_dirty = true;   // view_to_clip reads the bracket: a new matrix id
+     g_menu_sprxf_on = 0;
+     /* MENUINTERP2: the bracket is part of the frame's stream, so a replay zooms the page model and not the sprite objects */
+     if (g_ip_rec) { const uint32_t v = on ? 1u : 0u; ip_push(IPK_SPRITE, 0, 1, &v); }
+@@ -4396,6 +6204,8 @@ void gx_card_settle_because(const char *why)
+         if (i == used && used < 16) { tab[used].why = why; tab[used].n = 0; ++used; }
+         if (i < used) ++tab[i].n;
+     }
++    /* a capture the card took for this frame is made now, from the card */
++    cap_undefer();
+     /* classical from here on, whatever the card answers */
+     g_cp_active = 0;
+     raster_buffers();
+@@ -4418,6 +6228,10 @@ void gx_card_settle_because(const char *why)
+     f.pre = g_aa_src;
+     f.out = &out;
+     f.sink3d = g_cp_sink;
++    /* the held frame's triangles (a lean frame's made now, struct Rec) */
++    rec_lean_list();
++    f.tris = g.tris.data();
++    f.count = g.tris.size();
+     void (*const done)(void) = g_cp_sink_done;
+     g_cp_sink = nullptr;
+     g_cp_sink_done = nullptr;
+@@ -4474,10 +6288,60 @@ const uint32_t *gx_card_capture_picture()
+     f.ph = g_cp_geo.ph;
+     f.aa_mode = g_aa_mode;
+     f.out = &out;
++    /* a lean frame's triangles are not made yet: the card may draw the
++       record instead (GxGpuFrame::from_record) */
++    if (g_rec.lean && g_rec.on && !g_rec.listed) {
++        f.from_record = 1;
++        if (g_gpu_opaque(&f) == 1) return g_cp_scratch;
++        f.from_record = 0;
++    }
++    rec_lean_list();   /* the held frame's triangles, as the settle's */
++    f.tris = g.tris.data();
++    f.count = g.tris.size();
+     if (g_gpu_opaque(&f) != 1) { gx_card_settle(); return nullptr; }
+     return g_cp_scratch;
+ }
+ 
++int gx_card_capture_defer(uint16_t *dst, int x, int y, int w, int h, unsigned seq) {
++    if (!g_cp_active || !g_cp_fb || !g_gpu_opaque || g_cap_deferred) return 0;
++    if (!(g_rec.lean && g_rec.on && !g_rec.listed)) return 0;   /* the record draws it */
++    GxGpuOut out;
++    std::memset(&out, 0, sizeof out);
++    GxGpuFrame f;
++    std::memset(&f, 0, sizeof f);
++    f.settle = 2;
++    f.defer = 1;
++    f.cap_dst = dst;
++    f.cap_x = x;
++    f.cap_y = y;
++    f.cap_w = w;
++    f.cap_h = h;
++    f.cap_seq = seq;
++    f.outside_argb = kOldClear;
++    f.fb = &g_cp_fb->px[0][0];
++    f.stride = SCREEN_W;
++    f.cw = g_cp_geo.cw;
++    f.ch = g_cp_geo.ch;
++    f.px0 = g_cp_geo.px0;
++    f.py0 = g_cp_geo.py0;
++    f.pw = g_cp_geo.pw;
++    f.ph = g_cp_geo.ph;
++    f.aa_mode = g_aa_mode;
++    f.out = &out;
++    if (g_gpu_opaque(&f) != 1) return 0;
++    g_cap_defer = {dst, x, y, w, h};
++    g_cap_deferred = 1;
++    return 1;
++}
++
++void gx_card_capture_fence(unsigned seq) {
++    if (g_cap_fence) g_cap_fence(seq, 1);
++}
++
++int gx_card_capture_written(unsigned seq) { return g_cap_fence ? g_cap_fence(seq, 0) : 1; }
++
++void gx_set_capture_fence(int (*fence)(unsigned seq, int wait)) { g_cap_fence = fence; }
++
+ namespace {
+ 
+ /* Rec.601 luma, the channel weighting every edge filter of this family uses,
+@@ -5429,6 +7293,7 @@ void raster_ref(const RefArgs &ra, int tid, int nt) {
+     const bool want_id = ra.want_id;
+     const int pass_lo = ra.pass_lo, pass_hi = ra.pass_hi;
+     const bool wdepth = g_wdepth;
++    const bool have_fog = g_have_fog;
+     DepthRow *const depth = g_depth;
+     MaskRow *const stencil = g_stencil;
+     MaskRow *const attrid = g_attrid;
+@@ -5647,6 +7512,7 @@ void raster_ref(const RefArgs &ra, int tid, int nt) {
+             uint32_t *frow = fb.px[y];
+             uint8_t *irow = attrid[y];
+             uint8_t *trow = tlattr[y];
++            uint8_t *const fgrow = g_fogflag[y];
+             for (int x = minx; x <= maxx; ++x) {
+                 const float px = x + 0.5f;
+                 /* Coverage is decided on the undivided edge functions. The
+@@ -5747,6 +7613,7 @@ void raster_ref(const RefArgs &ra, int tid, int nt) {
+                        translucent-CLASS triangle whose per-pixel alpha came out
+                        31: an A3I5 or A5I3 texel at full opacity. */
+                     if (have_translucent) trow[x] = 0;
++                    if (have_fog) fgrow[x] = t.fog;
+                 } else {
+                     /* translucent: blend over the framebuffer, keep depth
+                        (DS translucent polys depth-test but do not write).
+@@ -5757,6 +7624,7 @@ void raster_ref(const RefArgs &ra, int tid, int nt) {
+                         static_cast<uint8_t>(0x40 | t.polyid);
+                     if (trow[x] == tl) continue;
+                     trow[x] = tl;
++                    if (have_fog) fgrow[x] &= t.fog;
+                     const uint32_t dst = frow[x];
+                     auto bl = [&](int k, int sh) {
+                         const uint32_t s = ch(k, sh);
+@@ -6107,6 +7975,7 @@ void gx_render(Framebuffer &fb) {
+         !(grid_env_ok() && g_gpu_opaque && !ab_mode() && gpu_grid_probe()))
+         grids_materialize_w(3);
+     capture_drill(false);
++    rec_check();   /* step 5.1, SM64DS_GXREC=1: the record against the list */
+     /* run interp1: what reached the raster is the frame; seal its record. */
+     if (g_ip_rec) ip_rec_seal();
+     /* LAST FRAME'S PRE-SMOOTHING COPY STOPS BEING THIS FRAME'S HERE, before
+@@ -6211,13 +8080,24 @@ void gx_render(Framebuffer &fb) {
+         if (have_shadow && have_translucent) break;
+     }
+     if (g.grid_translucent) have_translucent = true;
++    /* a lean frame's list is still empty (struct Rec): its runs say the same */
++    const bool lean = g_rec.lean && g_rec.on && !g_rec.listed;
++    size_t lean_mode2 = 0;
++    bool lean_fog = false;
++    if (lean)
++        for (const RecRun &r : g_rec.runs) {
++            if (r.st.mode == 3) have_shadow = true;
++            if (r.st.translucent) have_translucent = true;
++            if (r.st.mode == 2) ++lean_mode2;
++            if (r.st.fog) lean_fog = true;
++        }
+     /* THE TOON TABLE AND DISP3DCNT's SHADING BIT, read once for the frame and
+        only when a mode-2 polygon is in it (see gx_toon_table in ntr/gx.h). A
+        frame without one leaves g_toon_shade 0 and every band below takes the
+        plain modulation it always took. */
+     g_toon_shade = 0;
+     {
+-        size_t n2 = g.grid_mode2;
++        size_t n2 = g.grid_mode2 + lean_mode2;
+         for (const GxTriangle &t : g.tris)
+             if (t.mode == 2) ++n2;
+         if (n2) g_toon_shade = gx_toon_table(g_toon8);
+@@ -6267,6 +8147,38 @@ void gx_render(Framebuffer &fb) {
+        card fell back, or declined) carries on below exactly as it always did,
+        and the opaque-only call at the seam is still there for it. With no
+        backend registered, and in the A/B, none of this runs. */
++    /* THE FRAME'S FOG: on when DISP3DCNT says so and something takes it */
++    g_have_fog = false;
++    if (gx_fog_state(&g_fog)) {
++        g_have_fog = g_fog.rear_fog != 0 || lean_fog;
++        for (size_t i = 0; i < g.tris.size() && !g_have_fog; ++i)
++            g_have_fog = g.tris[i].fog != 0;
++    }
++    {
++        static const int fprobe = std::getenv("SM64DS_FOG_PROBE") ? 1 : 0;
++        static uint32_t flast = 1;
++        if (fprobe) {
++            uint32_t h = 2166136261u;
++            const uint8_t *pb = reinterpret_cast<const uint8_t *>(&g_fog);
++            for (size_t i = 0; i < sizeof g_fog; ++i) h = (h ^ pb[i]) * 16777619u;
++            h ^= g_have_fog ? 0x80000000u : 0u;
++            if (h != flast) {
++                flast = h;
++                size_t nf = 0;
++                for (const GxTriangle &t : g.tris) nf += t.fog;
++                std::fprintf(stderr,
++                             "[fog] %s: %zu of %zu triangles, %s depth, alpha_only %d shift %d "
++                             "color %08x a %d offset %04x rear %d/%04x table %02x %02x %02x "
++                             "%02x .. %02x %02x\n",
++                             g_have_fog ? "on" : (g_fog.enabled ? "enabled, unused" : "off"),
++                             nf, g.tris.size(), frame_wdepth() ? "W" : "Z", g_fog.alpha_only,
++                             g_fog.shift, (unsigned)g_fog.color_argb, g_fog.color_a,
++                             g_fog.offset, g_fog.rear_fog, g_fog.rear_depth, g_fog.table[0],
++                             g_fog.table[1], g_fog.table[2], g_fog.table[3], g_fog.table[30],
++                             g_fog.table[31]);
++            }
++        }
++    }
+     int gpu_drew = 0;
+     /* 1 when the card drew the translucent and shadow pass as well (and maybe
+        the edge smoothing: gpu_out.aa_done), so neither CPU pass runs below */
+@@ -6320,6 +8232,7 @@ void gx_render(Framebuffer &fb) {
+                        : (cw > 0 && ch > 0) ? fb.px[f.py0][f.px0] : 0xFF000000u;
+         f.toon_shade = g_toon_shade;
+         f.toon_rgb = g_toon8;
++        f.fog = g_have_fog ? &g_fog : nullptr;
+         f.full_ok = 2;
+         f.out = &gpu_out;
+         f.keep = g_cp_pending;
+@@ -6345,7 +8258,10 @@ void gx_render(Framebuffer &fb) {
+         }
+     }
+     /* a frame the card did not draw whole needs its triangles */
+-    if (!gpu_full) grids_materialize_w(4);
++    if (!gpu_full) {
++        rec_lean_list();
++        grids_materialize_w(4);
++    }
+     /* A frame the card did not keep goes on as an ordinary one: the CPU passes
+        draw into the clear colour, which the transparent fill did not leave */
+     if (g_cp_pending && !g_cp_active) clear_fill_classic(fb);
+@@ -6366,6 +8282,9 @@ void gx_render(Framebuffer &fb) {
+         }
+         if (have_translucent)
+             for (int y = 0; y < ch; ++y) std::memset(tlattr[y], 0, (size_t)cw);
++        if (g_have_fog)
++            for (int y = 0; y < ch; ++y)
++                std::memset(g_fogflag[y], g_fog.rear_fog ? 1 : 0, (size_t)cw);
+     }
+ 
+     /* SM64DS_TEX_ONLY=<hex teximage>: draw only the polygons that were
+@@ -6465,6 +8384,7 @@ void gx_render(Framebuffer &fb) {
+        instruction stream it was before filtering existed. */
+     constexpr int FILTER = decltype(ftag)::value;
+     const bool wdepth = g_wdepth;
++    const bool have_fog = g_have_fog;
+     /* This tile's rows. */
+     const int ty0 = tile * tile_h;
+     const int ty1 = (ty0 + tile_h < SCREEN_H ? ty0 + tile_h : SCREEN_H) - 1;
+@@ -6710,6 +8630,7 @@ void gx_render(Framebuffer &fb) {
+             uint32_t *frow = fb.px[y];
+             uint8_t *irow = attrid[y];
+             uint8_t *trow = tlattr[y];
++            uint8_t *const fgrow = g_fogflag[y];
+             int xs = minx, xe = maxx;
+             const bool sp_ok = !use_span || row_span(st, r0, r1, r2, minx, maxx, xs, xe);
+             if (big_tri && !big_row(a, b, c, py, minx, maxx, sp_ok, xs, xe))
+@@ -6816,6 +8737,7 @@ void gx_render(Framebuffer &fb) {
+                        translucent-CLASS triangle whose per-pixel alpha came out
+                        31: an A3I5 or A5I3 texel at full opacity. */
+                     if (have_translucent) trow[x] = 0;
++                    if (have_fog) fgrow[x] = t.fog;
+                 } else {
+                     /* translucent: blend over the framebuffer, keep depth
+                        (DS translucent polys depth-test but do not write).
+@@ -6826,6 +8748,7 @@ void gx_render(Framebuffer &fb) {
+                         static_cast<uint8_t>(0x40 | t.polyid);
+                     if (trow[x] == tl) continue;
+                     trow[x] = tl;
++                    if (have_fog) fgrow[x] &= t.fog;
+                     const uint32_t dst = frow[x];
+                     auto bl = [&](int k, int sh) {
+                         const uint32_t s = ch(k, sh);
+@@ -7047,6 +8970,7 @@ void gx_render(Framebuffer &fb) {
+         /* the frame's toon table, for its mode-2 polygons (0 = none) */
+         f.toon_shade = g_toon_shade;
+         f.toon_rgb = g_toon8;
++        f.fog = g_have_fog ? &g_fog : nullptr;
+         /* THE WHOLE-FRAME HAND-OVER (run cardfull). A backend that can draw the
+            second pass says so by returning 2; one that cannot returns 1 or 0
+            and nothing below changes. The smoothing is offered to it only
+@@ -7346,6 +9270,9 @@ void gx_render(Framebuffer &fb) {
+ 
+     /* the second pass: skipped when the card drew it (run cardfull) */
+     if (!gpu_full) run_checked(gpu_drew ? 1 : 0, 1);
++    /* fog, over a frame the processor drew (a card that drew only the opaque
++       pass left no fog flags here, so that frame goes unfogged) */
++    if (!gpu_full && !gpu_drew && g_have_fog) fog_pass(fb, cw, ch);
+ 
+     if (tm) t_pass1 = std::chrono::steady_clock::now();
+ 
+diff --git a/port/ntr/include/ntr/gx.h b/port/ntr/include/ntr/gx.h
+index af1ed3b..a19dc54 100644
+--- a/port/ntr/include/ntr/gx.h
++++ b/port/ntr/include/ntr/gx.h
+@@ -19,6 +19,7 @@
+ #define NTR_GX_H
+ 
+ #include <stdint.h>
++#include <vector>
+ 
+ #include "ntr/ppu.h"
+ 
+@@ -100,9 +101,43 @@ struct GxTriangle {
+     // POLYGON_ATTR bit 14: this polygon's depth test is EQUAL (within the
+     // hardware's tolerance) instead of LESS. See w_depth_fail in gx.cpp.
+     uint8_t depth_eq;
++    // POLYGON_ATTR bit 15: this polygon takes the frame's fog (see GxFog).
++    // It sits in what was padding, so the record's size is unchanged.
++    uint8_t fog;
+     uint32_t dbg_tex;      // TEXIMAGE_PARAM that was bound (diagnostics only)
+ };
+ 
++// ---- THE FRAME'S FOG (DISP3DCNT bits 6-11, FOG_COLOR, FOG_OFFSET, FOG_TABLE)
++//
++// The DS fogs after the frame is drawn: each pixel whose fog flag is set (the
++// opaque polygon's POLYGON_ATTR bit 15, cleared by a translucent polygon
++// without it; the rear plane's from CLEAR_COLOR bit 15) is blended toward
++// FOG_COLOR by a density looked up from its depth. The depth is the DS's
++// 15-bit one (the 24-bit depth buffer's top bits): z * 0x7FFF for a Z frame,
++// w * 8 (w in raw 1/4096 units, >> 9, saturating) for a W frame. Entry n of
++// the table sits at FOG_OFFSET + (n * 0x400 >> shift); before entry 0 the
++// density is entry 0's, past entry 31 it is entry 31's, between two entries
++// it is interpolated; 127 means 128 (all fog). gx_fog_density computes it.
++// The game sets it every frame from the stage (Stage::RenderFog).
++struct GxFog {
++    int enabled;           // DISP3DCNT bit 7
++    int alpha_only;        // DISP3DCNT bit 6: only the alpha is fogged
++    int shift;             // DISP3DCNT bits 8-11
++    uint32_t color_argb;   // FOG_COLOR as 0xFFRRGGBB
++    int color_a;           // FOG_COLOR bits 16-20 (0..31)
++    int offset;            // FOG_OFFSET, 0..0x7FFF
++    uint8_t table[32];     // FOG_TABLE, 0..127 each
++    int rear_fog;          // CLEAR_COLOR bit 15: the rear plane is fogged
++    int rear_depth;        // CLEAR_DEPTH, 0..0x7FFF
++};
++
++// The frame's fog registers into *out; 1 when fog is on, 0 (and *out
++// zeroed) when it is off or there is no I/O.
++int gx_fog_state(GxFog *out);
++
++// Density 0..128 at a 15-bit DS depth.
++int gx_fog_density(const GxFog &f, int depth15);
++
+ // ---- A SMOOTHED TRIANGLE'S GRID, KEPT WHOLE FOR THE CARD (run hunt8, SMOOTHGPU1)
+ //
+ // With SmoothModels on, one source triangle becomes a grid of up to 64
+@@ -141,10 +176,130 @@ struct GxGrid {
+     uint8_t from_pool;      // points are in the shape store's pool, else the frame arena
+ };
+ 
++// ---- THE FRAME FOR A CARD THAT TRANSFORMS VERTICES ITSELF (the 3DS port's
++// step 5; gx.cpp's struct Rec has the whole argument). SM64DS_GXREC=1 records
++// the frame beside the polygon list:
++//   v      each vertex as the display list gave it: model x, y, z (raw 4.12,
++//          the VTX command's own), the id of the matrices it rode, its colour
++//          (0xAARRGGBB, as the list's) and texel coordinates (after texgen)
++//   idx    three indices into v per triangle, in the list's order and winding
++//   runs   the triangles under one polygon state: `st` is that state (a
++//          GxTriangle with its corners zeroed, as GxGrid::st), `first` its
++//          first triangle, `count` how many
++//   mtx    per id, model space -> the framebuffer in homogeneous form: a
++//          model point (x, y, z, 1) * m (row vector, raw units scaled in)
++//          is (X w, Y w, Z w, w) with X, Y the framebuffer pixel and Z the
++//          list's depth (GxVertex::z after the divide). The near clip is the
++//          plane Z = 0 when `persp`; an orthographic id has no near plane
++//          (gx.cpp clips it at w only).
++// The triangle each run's corners make, clipped at that plane, is the list's
++// triangle; each triangle rides the projection of its newest vertex (the
++// largest index), which is the projection gx.cpp clipped it under.
++// `id` is the vertex's matrix id in bits 0-14 and, in bit 15, whether that
++// id's projection is a perspective one (GxRecMatrix::persp): read as a signed
++// short, an orthographic vertex is >= 0 and a perspective one < 0. idx holds
++// 16-bit indices (a recorded frame has fewer than 0xFFFF vertices).
++struct GxRecVertex {
++    int16_t x, y, z;
++    uint16_t id;
++    uint32_t color;
++    float u, v;
++};
++struct GxRecRun {
++    GxTriangle st;
++    uint32_t first, count;
++    uint16_t id_lo, id_hi;   // the matrix ids its triangles ride, lowest and highest
++};
++struct GxRecMatrix {
++    float m[16];
++    uint8_t persp;
++};
++// An id's matrix in its two factors (interpolation, port3ds interp3ds.cpp):
++// m = pos x pws with rows 0-2 times 1/4096, pos the position matrix (model to
++// view, the DS's row-vector form), pws the projection, widen and viewport
++// map gx_take_record folded in.
++// src is the display list the id's vertices streamed from (0: fed by hand)
++// and shape a hash of the matrix commands before them (run interp1's keys).
++// With gx_record_id_stats on (stats 1): vhash, the FNV-1a hash of the id's
++// vertices' raw x, y, z as 16-bit words in vertex order; nverts of them from
++// `first` (an id's vertices are one run); csum, their x, y, z summed as floats
++// in that order.
++struct GxRecRaw {
++    float pos[16];
++    float pws[16];
++    uint32_t src, shape;
++    uint32_t stats, vhash, nverts, first;
++    float csum[3];
++};
++struct GxRecord {
++    std::vector<GxRecVertex> v;
++    std::vector<uint16_t> idx;
++    std::vector<GxRecRun> runs;
++    std::vector<GxRecMatrix> mtx;
++    // filled (one per mtx) only when the caller sets want_raw before taking
++    std::vector<GxRecRaw> raw;
++    bool want_raw = false;
++    // gx_take_record(into, true): where gx.cpp keeps each id's matrices as
++    // recorded (-1: none pending), and the frame's presentation then, which
++    // gx_record_finish makes into `mtx` -- on another thread if the caller likes
++    int pend_slot = -1;
++    float pend_frame[8] = {};
++};
++// This frame's record into `into` (its vectors swapped in, so the record
++// survives the next gx_reset, and gx.cpp keeps `into`'s old capacity): 1 when
++// the frame was recorded whole, 0 when it was not (SM64DS_GXREC off, a frame
++// the recorder does not take, or one it stopped on); `into` is then emptied.
++// defer (not with want_raw): `mtx` is left to gx_record_finish, which may run
++// on any thread once this has returned (the products are ~1.4 ms of a 3DS
++// title frame with the head up: the card's present makes them on core 2).
++int gx_take_record(GxRecord &into, bool defer = false);
++// The same, but a copy, with its matrices made: the record stays for the take
++// (the display capture draws the frame before it is presented).
++int gx_copy_record(GxRecord &into);
++// A deferred take's `mtx` (nothing when there is none pending)
++void gx_record_finish(GxRecord &into);
++// LEAN FRAMES (step 5.2b), for a card that draws every frame it keeps from
++// the record: 1 makes every recorded frame ONLY recorded (no projected
++// triangles), its polygon list made from the record wherever it is wanted
++// (gx_render for a frame the card does not take, the settle and capture,
++// gx_polygons, gx_record_to_list). 0 (the default) records beside the list.
++void gx_record_configure(int lean);
++// 1: the record keeps each id's vertex hash, sum and count as it is made
++// (GxRecRaw stats), for an interpolator that would otherwise walk it again.
++void gx_record_id_stats(int on);
++// A lean frame's triangles into the list now (a card that cannot draw this
++// frame's record and will take the triangles instead); nothing otherwise.
++void gx_record_to_list();
++// The size of this frame's record so far (0, 0 when there is none).
++void gx_record_size(size_t &verts, size_t &tris);
++
+ // Feed the engine. `gx_write_port` takes a geometry-port address in
+ // 0x4000440..0x40005FF; `gx_write_fifo` takes a word pushed at 0x4000400.
+ void gx_write_port(uint32_t addr, uint32_t value);
+ void gx_write_fifo(uint32_t word);
++// The same for n words in a row (a display list sent to the FIFO).
++void gx_write_fifo_n(const uint32_t *src, int n);
++// THE LIST MEMO (gx.cpp, the record's lean frames): 0 off, 1 a display list
++// made only of geometry and seen before with the same entry state puts its
++// kept result into the record instead of decoding again, 2 does both and
++// compares ([lmemo] MISMATCH lines). Setting it empties the memo.
++void gx_list_memo(int mode);
++// Why lists were not replayed since the last call, as one [lmemo] line.
++void gx_list_memo_report();
++// The game is about to send the display list at src (`words` long) to the
++// FIFO, in chunks or whole: the memo keys on the whole list (the 3DS port
++// wraps the ROM's func_0205a358 to say so).
++void gx_list_begin(const uint32_t *src, int words);
++// Lists that came to it, hits and their words, and verify mismatches (ever).
++void gx_list_memo_stats(uint32_t &lists, uint32_t &hits, uint32_t &words_hit, uint32_t &bad,
++                        bool take);
++// A DRY FRAME (the 3DS port's frame skip): every command still runs as the
++// game sends it, so what the game reads back (the matrices, the position and
++// vector tests, GXSTAT) is exact, but a list the memo would replay applies
++// only what it leaves in the engine's state -- its vertices and triangles,
++// which nobody will draw, are not put into the record. Set after gx_reset,
++// for that frame; the frame's record is not to be taken.
++void gx_frame_dry(int on);
+ 
+ // Reset the command stream, matrix stacks and polygon list.
+ void gx_reset();
+@@ -216,6 +371,9 @@ void gx_pltt_base(uint32_t value);
+ // Diagnostic stream hash: every word entering the engine since the last
+ // reset, so smokes can separate "different stream" from "ignored stream".
+ uint32_t gx_stream_hash_reset();
++// 0: the stream hash above is not kept (a host whose code never reads it; it
++// cost a multiply a command word). Default 1.
++void gx_stream_hash_enable(int on);
+ uint32_t gx_state_hash();  // pos matrix + first slots
+ int gx_store_count_reset();
+ 
+@@ -239,6 +397,18 @@ const GxTriangle *gx_polygons(size_t &count);
+ // The polygon count only: the triangles the list holds plus the ones its kept
+ // smoothed grids stand for, without turning the grids back into triangles.
+ size_t gx_polygon_count();
++// What a GPU-side transform would record (the 3DS port's step 5), since the
++// last call: per frame the vertices, triangles, state runs and matrix ids,
++// summed into sum[] and the largest frame's into max[]; returns the frames
++// (gx_resets) they cover. Only counted, and reset by the call.
++int gx_step5_counts(unsigned sum[4], unsigned max[4]);
++// Hand the triangle list over: `into` and the list are swapped, so `into` now
++// owns the frame's triangles (they survive the next gx_reset) and the list
++// carries on in `into`'s old buffer, emptied, its capacity kept. Returns the
++// data pointer the list had, which is what gx_render handed a backend in
++// GxGpuFrame::tris. For a backend that draws a kept frame after the next
++// frame's command stream has begun (the 3DS port presents on another core).
++const GxTriangle *gx_take_triangles(std::vector<GxTriangle> &into);
+ 
+ // Bumped every time gx_invalidate_textures throws the decode cache away, so a
+ // backend holding copies of those textures knows to drop them.
+@@ -299,6 +469,10 @@ struct GxGpuFrame {
+     // per entry, in the units the vertex colour travels in.
+     int toon_shade;
+     const float *toon_rgb;
++    // THE FRAME'S FOG, or null when it has none (fog off, or no polygon with
++    // its fog bit). See GxFog; the software pass applies it after the
++    // translucent pass, so a backend that draws the frame whole does too.
++    const GxFog *fog;
+ 
+     // ---- THE WHOLE FRAME ON THE CARD (run cardfull, lane CARDFULL1) ---------
+     // Everything below is for a backend that draws the translucent and shadow
+@@ -352,9 +526,28 @@ struct GxGpuFrame {
+     //         says so; 2 = write into `pre` the picture the display capture
+     //         reads (the frame before the smoothing under the overlay, no fade)
+     //         and leave fb alone. Both answer 1, or 0 when the card cannot
+-    //         (then the 3D of that one frame is the clear colour).
++    //         (then the 3D of that one frame is the clear colour). tris /
++    //         count are the held frame's triangles again (a lean frame,
++    //         gx_record_configure, has none until a settle makes them).
++    // from_record  with settle 2, a lean frame: tris / count are NOT made yet
++    //         and the card may draw the picture from the frame's record
++    //         (gx_copy_record) instead, answering 1; any other answer and the
++    //         settle is asked again with the triangles. Making them was most
++    //         of a capture on the 3DS (the four dual-screen minigames).
++    // defer   with settle 2 (gx_card_capture_defer): 1 = the card may write the
++    //         capture itself, later, when it presents this frame: the picture
++    //         settle 2 would make, cap_w x cap_h from (cap_x, cap_y), as BGR555
++    //         with bit 15 set into cap_dst (cap_w a row), done before the fence
++    //         (gx_set_capture_fence) for cap_seq returns. Answer 1 to take it. -1 = a
++    //         taken one is withdrawn (the frame is being settled after all and
++    //         is captured now).
+     int keep;
+     int settle;
++    int from_record;
++    int defer;
++    uint16_t *cap_dst;
++    int cap_x, cap_y, cap_w, cap_h;
++    unsigned cap_seq;   // the capture's number (ppu_capture_shown)
+     // slot    with settle 3 (run hunt8, lane GPUINTERP1): 1 the retained tick's
+     //         composite, 2 the retained picture between two ticks
+     int slot;
+@@ -465,6 +658,43 @@ void gx_clear_fill(Framebuffer &fb);
+ #define GX_OV_NONE   0x00u
+ #define GX_OV_FRONT  0xFFu
+ #define GX_OV_BEHIND 0xFEu
++// A BLEND WITH THE 3D LAYER (a semi-transparent sprite over the 3D, BLDALPHA's
++// eva/evb), for a host whose card says it can draw one (gx_card_blend_ok):
++// alpha 1..0xEF. The colour is the sprite's share, premultiplied (top *
++// eva / 16), and the alpha byte is 255 - 16 * evb, so the 3D pixel's share is
++// what the present adds: c + dst * (1 - a / 255), clamped, the DS's blend in
++// 8 bits. Where the 3D drew nothing dst is the clear colour, as the
++// processor's blend reads it. gx_card_note_blend: such a word was written this
++// frame. Without the card's say-so the compositor settles instead, as before.
++inline bool gx_ov_is_blend(uint32_t w)
++{
++    const uint32_t a = w >> 24;
++    return a != 0 && a < GX_OV_BEHIND;
++}
++inline uint32_t gx_ov_blend_word(uint32_t top, int eva, int evb)
++{
++    auto share = [&](int sh) {
++        const int v = (int)((top >> sh) & 0xFFu) * eva / 16;
++        return (uint32_t)(v > 255 ? 255 : v) << sh;
++    };
++    int a = 255 - 16 * evb;
++    if (a < 1) a = 1;
++    return (uint32_t)a << 24 | share(16) | share(8) | share(0);
++}
++// The word over a picture's own pixel `base` (a settle's resolve).
++inline uint32_t gx_ov_blend_apply(uint32_t w, uint32_t base)
++{
++    const int k = 255 - (int)(w >> 24);
++    auto mix = [&](int sh) {
++        const int v = (int)((w >> sh) & 0xFFu) + ((int)((base >> sh) & 0xFFu) * k + 127) / 255;
++        return (uint32_t)(v > 255 ? 255 : v) << sh;
++    };
++    return 0xFF000000u | mix(16) | mix(8) | mix(0);
++}
++void gx_card_set_blend_ok(int ok);
++int gx_card_blend_ok();
++void gx_card_note_blend();
++int gx_card_blend_seen();
+ void gx_card_present_allow(int allow);
+ int gx_card_overlay_active();
+ void gx_card_settle();
+@@ -472,6 +702,17 @@ void gx_card_settle();
+ // at exit, which is how a frame that reads the picture back stays visible.
+ void gx_card_settle_because(const char *why);
+ const uint32_t *gx_card_capture_picture();
++// THE CAPTURE, DEFERRED: 1 when the card will write this frame's capture
++// (w x h from (x, y) of the picture, BGR555 into dst) as it presents the
++// frame (GxGpuFrame::defer), 0 when the caller must capture now. Whatever
++// reads or writes a captured block first calls gx_card_capture_fence, which
++// returns once capture `seq` (0: every one the card took) is written;
++// gx_card_capture_written says whether it is, without waiting. The card's
++// fence(seq, wait) answers both (1: written).
++int gx_card_capture_defer(uint16_t *dst, int x, int y, int w, int h, unsigned seq);
++void gx_card_capture_fence(unsigned seq = 0);
++int gx_card_capture_written(unsigned seq);
++void gx_set_capture_fence(int (*fence)(unsigned seq, int wait));
+ 
+ // ---- A HELD TICK UNDER SMOOTHMOTION (run hunt8, lane CARDSM1) ----------------
+ // With the SmoothMotion key on, the pictures between two ticks are drawn from

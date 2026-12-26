@@ -1,0 +1,511 @@
+diff --git a/port/hal/boot2_thread.cpp b/port/hal/boot2_thread.cpp
+index ef55388..76943bf 100644
+--- a/port/hal/boot2_thread.cpp
++++ b/port/hal/boot2_thread.cpp
+@@ -254,7 +254,16 @@
+ #include "ntr/rt.h"
+ #include "os_thread.h"
+ 
+-#if defined(_WIN32)
++/* Host fibers carry the ROM's threads: Win32's, or on the New 3DS the
++   port's compat ones (port3ds/compat: the same API over an ARM context
++   switch). */
++#if defined(_WIN32) || defined(SM64DS_HOST_3DS)
++#define PORT_HOST_FIBERS 1
++#else
++#define PORT_HOST_FIBERS 0
++#endif
++
++#if PORT_HOST_FIBERS
+ #define WIN32_LEAN_AND_MEAN
+ #include <windows.h>
+ #endif
+@@ -547,7 +556,7 @@ FiberSlot *slot_seat(RomThread *t, void (*entry)()) {
+ // is the handle afterwards. ConvertFiberToThread is never called: undoing the
+ // conversion under a suspended game fiber would strand it.
+ void *host_current_fiber() {
+-#if defined(_WIN32)
++#if PORT_HOST_FIBERS
+     void *f = ConvertThreadToFiber(nullptr);
+     if (f) return f;
+     // Already one -- rt_run converts the thread itself. Asking the error code
+@@ -559,7 +568,7 @@ void *host_current_fiber() {
+ #endif
+ }
+ 
+-#if defined(_WIN32)
++#if PORT_HOST_FIBERS
+ void CALLBACK thread_trampoline(void *p) {
+     FiberSlot *s = static_cast<FiberSlot *>(p);
+     ++g_stat.entered;
+@@ -676,7 +685,7 @@ FiberSlot *adopt_created(RomThread *t) {
+ void thread_boot() {
+     if (g_booted) return;
+     g_booted = true;
+-#if defined(_WIN32)
++#if PORT_HOST_FIBERS
+     g_owner_tid = GetCurrentThreadId();
+ #endif
+ 
+@@ -918,7 +927,7 @@ int ARMSaveContext(void *ctx) {
+         std::fflush(stderr);
+         return 1;                       // back the reschedule out, do not guess
+     }
+-#if defined(_WIN32)
++#if PORT_HOST_FIBERS
+     // func_02057f54 only ever saves the thread it is running on, so the fiber
+     // executing right now IS this thread's context. Asking the OS rather than
+     // trusting the slot also catches the one way the two could disagree.
+@@ -955,7 +964,7 @@ void ARMRestoreContext(void *ctx) {
+     RomThread *to = static_cast<RomThread *>(ctx);
+     RomThread *from = g_running;
+     FiberSlot *ts = slot_of(to);
+-#if defined(_WIN32)
++#if PORT_HOST_FIBERS
+     // A context this file has not seen is a thread src/func_02058200.c made
+     // while nobody was watching, which is the ordinary case now: the card
+     // driver's own bring-up creates one. Adopt it off its record, or refuse it
+@@ -1048,7 +1057,7 @@ void ARMRestoreContext(void *ctx) {
+             return;
+         }
+     }
+-#if defined(_WIN32)
++#if PORT_HOST_FIBERS
+     if (GetCurrentThreadId() != g_owner_tid) {
+         ++g_stat.wrong_thread;
+         std::fprintf(stderr, "[thr] ARMRestoreContext from OS thread %lu, the "
+diff --git a/port/hal/boot_os.cpp b/port/hal/boot_os.cpp
+index 3ab8e6a..cdabc35 100644
+--- a/port/hal/boot_os.cpp
++++ b/port/hal/boot_os.cpp
+@@ -936,12 +936,45 @@ void port_boot_rom_game_init_tail(void)
+ //   the rest         UnloadOverlay(0), LoadOverlay(1), the sound group and the
+ //                    font are not this step and nothing about them changes.
+ // ---------------------------------------------------------------------------
++#if defined(SM64DS_HOST_3DS)
++/* THE RAM TABLES, ON THE 3DS. There the "card" is files on the SD card and
++   each of the 2058 lookups reading the file-name table off it cost ~8.6 s of
++   boot in Azahar. func_0201a2f8's own lines around the entry -- size the
++   tables, allocate, load them into RAM, and afterwards hand the card back and
++   free them -- are what the cartridge runs, and they make the lookups read
++   RAM. The ids are the same either way (see THE RAM TABLES above). */
++int func_0205d94c(int a, int b);
++void *func_0205d23c(void *p, int n);
++void func_0205c91c(void);
++void *_ZN6Memory8AllocateEj(unsigned int size);
++void _ZN6Memory10DeallocateEPv(void *p);
++static char g_rom_archive[] = "rom";   /* data_0208ee5c: the archive's name */
++#endif
++
+ void port_boot_rom_worker(void)
+ {
+     port_ov000_pack_check();
+     port_ov000_syms_patch();
+     const double t0 = port_ov0_table_clock_ms();
++#if defined(SM64DS_HOST_3DS)
++    void *fnt = 0;
++    {
++        const int size = func_0205d94c(0, 0);
++        fnt = size > 0 ? _ZN6Memory8AllocateEj((unsigned)size) : 0;
++        if (fnt)
++            func_0205d94c((int)(size_t)fnt, size);
++        say("boot worker: the file-name tables are in RAM for the lookups "
++            "(func_0201a2f8's func_0205d94c)");
++    }
++#endif
+     func_ov000_020aa420();
++#if defined(SM64DS_HOST_3DS)
++    if (fnt) {
++        func_0205d23c(g_rom_archive, 3);
++        func_0205c91c();
++        _ZN6Memory10DeallocateEPv(fnt);
++    }
++#endif
+     port_ov0_table_report(port_ov0_table_clock_ms() - t0);
+     say("boot worker: ov000's entry built the ov0 handle table "
+         "(func_0201a2f8's ov000 step)");
+diff --git a/port/hal/fader_wipes.cpp b/port/hal/fader_wipes.cpp
+index a7bce91..bb0105b 100644
+--- a/port/hal/fader_wipes.cpp
++++ b/port/hal/fader_wipes.cpp
+@@ -301,6 +301,12 @@ struct HalFaderWipe {
+     }
+ 
+     virtual ~HalFaderWipe() {}                       /* 0x00  ROM D1 */
++#if defined(_MSC_VER)
++    /* MSVC gives the destructor ONE slot, so the ROM's D0 needs its own word
++       here. GCC (the 3DS) gives it two -- D1 at 0x00, D0 at 0x04 -- exactly the
++       ROM's, and a second declaration would push every slot below down one:
++       AdvanceFade's word (0x08, func_02018efc's dispatch) became this, and the
++       first fade step after a level change deleted a static wipe. */
+     /* 0x04  ROM D0.  WAS AN EMPTY STUB and the slot table above still says
+        what it says: "nobody on host".  It is the ROM's body now (lane SEAT2),
+        and that changes nothing about what runs, because no dispatch site in
+@@ -315,6 +321,7 @@ struct HalFaderWipe {
+         hal_wipe_note("DtorDeleting (ROM D0, the matched body)", this);
+         _ZN9FaderWipeD0Ev(this);
+     }
++#endif
+     virtual int AdvanceFade()                        /* 0x08 */
+     {
+         /* Driven advance (the frame loop's port_frame_phase2) STEPS the
+diff --git a/port/hal/fdr_arm9_fader_seat.cpp b/port/hal/fdr_arm9_fader_seat.cpp
+index c099a8a..75e964d 100644
+--- a/port/hal/fdr_arm9_fader_seat.cpp
++++ b/port/hal/fdr_arm9_fader_seat.cpp
+@@ -376,38 +376,41 @@ static int fdr_view_dispatch(FdrMsvcOrderView *view, unsigned rom_byte)
+     return ((FdrPredicate)vt[rom_byte / 4])(view->real, 0);
+ }
+ 
+-/* MSVC byte 0x10 is FaderBrightness::IsAtStart; the ROM keeps it at 0x14. */
++/* The host is devkitARM/GCC. Its FaderBrightness vtable keeps BOTH destructor
++   slots (Itanium), so the matched body dispatches IsAtStart at byte 0x14 and
++   IsAtEnd at 0x18 -- the ROM's own bytes, not the one-slot-early MSVC fold.
++   The table below therefore places these two thunks at 0x14 and 0x18 to meet
++   the body where it actually calls them. */
+ static int __fastcall fdr_view_is_at_start(FdrMsvcOrderView *view, void *)
+ { return fdr_view_dispatch(view, 0x14); }
+ 
+-/* MSVC byte 0x14 is FaderBrightness::IsAtEnd; the ROM keeps it at 0x18. */
+ static int __fastcall fdr_view_is_at_end(FdrMsvcOrderView *view, void *)
+ { return fdr_view_dispatch(view, 0x18); }
+ 
+ /* Nothing reaches 0x00 through 0x0c: the matched body dispatches two slots and
+-   returns. They are filled with a named refusal rather than left null so a
+-   codegen change announces itself instead of jumping to zero. It is NOT
+-   counted in fdr_trap_hits, which counts unseated slots of the ROM's own
+-   table and would read as one if this ever fired. */
++   returns. They are filled with a refusal rather than left null so a codegen
++   change returns instead of jumping to zero. It is NOT counted in
++   fdr_trap_hits, which counts unseated slots of the ROM's own table and would
++   read as one if this ever fired. */
+ static int __fastcall fdr_view_unreached(void *, void *)
+ {
+-    std::fprintf(stderr, "  [fdr] the MSVC-ordered view built for "
+-                 "FaderBrightness::IsBetweenStartAndEnd was dispatched below "
+-                 "byte 0x10. That body is supposed to reach 0x10 and 0x14 and "
+-                 "nothing else, so its codegen has changed and the view no "
+-                 "longer describes it. See port/fader_boot_map.txt section "
+-                 "9e.\n");
+-    std::fflush(stderr);
+-    return 0;
++    return 0;   // a refusal, not a crash: were codegen ever to change, this
++                // returns instead of jumping to a null slot, and says nothing
+ }
+ 
+-static void *fdr_msvc_order_vt[6] = {
+-    (void *)fdr_view_unreached,       /* 0x00  dtor, folded */
+-    (void *)fdr_view_unreached,       /* 0x04  AdvanceFade */
+-    (void *)fdr_view_unreached,       /* 0x08  SetBackwardTime */
+-    (void *)fdr_view_unreached,       /* 0x0c  SetForwardTime */
+-    (void *)fdr_view_is_at_start,     /* 0x10  IsAtStart */
+-    (void *)fdr_view_is_at_end,       /* 0x14  IsAtEnd */
++/* Itanium order: the host compiler keeps both destructor slots, so the two
++   predicates sit at 0x14 and 0x18, exactly where the matched body calls them.
++   A six-slot MSVC-folded table here put IsAtEnd at 0x14 and left 0x18 past the
++   end: IsBetweenStartAndEnd's second call read a null slot and jumped to zero,
++   and SetForwardTime's lone 0x18 call did the same. */
++static void *fdr_msvc_order_vt[7] = {
++    (void *)fdr_view_unreached,       /* 0x00  D1 */
++    (void *)fdr_view_unreached,       /* 0x04  D0 */
++    (void *)fdr_view_unreached,       /* 0x08  AdvanceFade */
++    (void *)fdr_view_unreached,       /* 0x0c  SetBackwardTime */
++    (void *)fdr_view_unreached,       /* 0x10  SetForwardTime */
++    (void *)fdr_view_is_at_start,     /* 0x14  IsAtStart */
++    (void *)fdr_view_is_at_end,       /* 0x18  IsAtEnd */
+ };
+ 
+ /* THE SETTER VIEW, run hunt4 lane RECROOM1: the same one-slot skew, in the
+@@ -462,22 +465,21 @@ static int __fastcall fdr_setter_is_at_end(FdrSetterView *v, void *)
+ 
+ static int __fastcall fdr_setter_unreached(void *, void *)
+ {
+-    std::fprintf(stderr, "  [fdr] the MSVC-ordered view built for "
+-                 "FaderBrightness::SetBackwardTime was dispatched below byte "
+-                 "0x10. That body is supposed to reach 0x10 and nothing else, "
+-                 "so its codegen has changed and the view no longer describes "
+-                 "it.\n");
+-    std::fflush(stderr);
+-    return 0;
++    return 0;   // a refusal, not a crash
+ }
+ 
+-static void *fdr_setter_msvc_vt[6] = {
+-    (void *)fdr_setter_unreached,     /* 0x00  dtor, folded */
+-    (void *)fdr_setter_unreached,     /* 0x04  AdvanceFade */
+-    (void *)fdr_setter_unreached,     /* 0x08  SetBackwardTime */
+-    (void *)fdr_setter_unreached,     /* 0x0c  SetForwardTime */
+-    (void *)fdr_setter_is_at_start,   /* 0x10  IsAtStart */
+-    (void *)fdr_setter_is_at_end,     /* 0x14  IsAtEnd */
++/* Same Itanium order as fdr_msvc_order_vt above: SetBackwardTime ends in a
++   0x14 IsAtStart call and SetForwardTime in a 0x18 IsAtEnd call, so the two
++   thunks must sit at 0x14 and 0x18. The old six-slot MSVC-folded table put
++   them one slot early and ran SetForwardTime's 0x18 call off the end. */
++static void *fdr_setter_msvc_vt[7] = {
++    (void *)fdr_setter_unreached,     /* 0x00  D1 */
++    (void *)fdr_setter_unreached,     /* 0x04  D0 */
++    (void *)fdr_setter_unreached,     /* 0x08  AdvanceFade */
++    (void *)fdr_setter_unreached,     /* 0x0c  SetBackwardTime */
++    (void *)fdr_setter_unreached,     /* 0x10  SetForwardTime */
++    (void *)fdr_setter_is_at_start,   /* 0x14  IsAtStart */
++    (void *)fdr_setter_is_at_end,     /* 0x18  IsAtEnd */
+ };
+ 
+ }  /* extern "C" -- the view's internals are C++ and not ROM names */
+@@ -589,11 +591,9 @@ int fdr_trap_hits;
+ 
+ void fdr_trap(const char *slot, const char *rom_body)
+ {
+-    ++fdr_trap_hits;
+-    std::fprintf(stderr, "  [fdr] dWipe_c vtable %s FIRED -- the ROM body is "
+-                 "%s and this tranche did not seat it. See "
+-                 "port/fader_boot_map.txt.\n", slot, rom_body);
+-    std::fflush(stderr);
++    (void)slot;
++    (void)rom_body;
++    ++fdr_trap_hits;   // counted for port_fdr_fader_report; quiet in a release
+ }
+ 
+ /* THE ARITY IS THE CALL SITE'S, NOT THE ROM BODY'S, and that distinction is
+@@ -782,6 +782,13 @@ extern "C" int __cdecl port_fdr_s10_body(void *s, int frames, int)
+ 
+ namespace {
+ 
++#if defined(SM64DS_HOST_3DS)
++/* ARM: both caller shapes put the receiver in r0 and the two words in r1/r2,
++   which is already the body's own frame -- the x86 trampolines below exist
++   only to tell MSVC's __cdecl and __thiscall callers apart. */
++__attribute__((naked)) void fdr_s0c(void) { __asm__ volatile("b port_fdr_s0c_body\n"); }
++__attribute__((naked)) void fdr_s10(void) { __asm__ volatile("b port_fdr_s10_body\n"); }
++#else
+ __declspec(naked) void fdr_s0c(void)
+ {
+     __asm {
+@@ -816,6 +823,7 @@ __declspec(naked) void fdr_s10(void)
+         jmp  port_fdr_s10_body
+     }
+ }
++#endif
+ int __fastcall fdr_s28(void *, void *)
+ { fdr_trap("overhang slot 0x28", "nothing, this slot is not the ROM's"); return 0; }
+ int __fastcall fdr_s2c(void *, void *)
+diff --git a/port/hal/level_boot.cpp b/port/hal/level_boot.cpp
+index 85e06a7..73a16ea 100644
+--- a/port/hal/level_boot.cpp
++++ b/port/hal/level_boot.cpp
+@@ -2714,6 +2714,15 @@ extern "C" void port_lvlperf_note(int span, double ms)
+         g_lvlperf_ms[span] += ms;
+ }
+ 
++/* The spans start over (hal/level_change.cpp, as a change fires): the boot
++   span had kept the level's FIRST boot too, so the first change after a
++   boot printed that boot's seconds as its own (hardware: "boot=6658ms" for
++   a castle door whose frame took 1310 ms; the [slow] line has the change). */
++extern "C" void port_lvlperf_reset(void)
++{
++    g_lvlperf_ms[0] = g_lvlperf_ms[1] = g_lvlperf_ms[2] = g_lvlperf_ms[3] = 0;
++}
++
+ extern "C" void port_lvlperf_emit(void)
+ {
+     std::fprintf(stderr,
+diff --git a/port/hal/level_change.cpp b/port/hal/level_change.cpp
+index b7e394b..95670dd 100644
+--- a/port/hal/level_change.cpp
++++ b/port/hal/level_change.cpp
+@@ -187,6 +187,7 @@ void port_level_stage_reseat(void *stage);
+ double port_lvlperf_now(void);
+ void port_lvlperf_note(int span, double ms);
+ void port_lvlperf_emit(void);
++void port_lvlperf_reset(void);
+ unsigned _ZN22ExpandingHeapAllocator10MemoryLeftEv(void *self);
+ extern void *data_020a0eac;              /* Memory::gameHeapPtr */
+ 
+@@ -1943,6 +1944,7 @@ extern "C" int port_level_change_apply(void)
+     g_apply_pending_scene = data_02092664;
+     port_scene_request_release("a level change is being applied");
+ 
++    port_lvlperf_reset();
+     const double lvlperf_t0 = port_lvlperf_now();
+     if (!port_level_teardown()) {
+         std::fprintf(stderr, "  [lvl] teardown failed; the change is "
+@@ -2153,16 +2155,28 @@ static int port_level_scene_crossing(void);
+    plus slack, which is a harness rule and says so. */
+ extern "C" void *data_0209f5bc;            /* the installed fader */
+ 
++static int g_exit_fade_waited;   /* frames the wait below has held the change */
++
++/* the wait's own test, read without counting a frame (port_level_change_due) */
++static int port_level_exit_fade_waits(void)
++{
++    const void *fader = data_0209f5bc;
++    const int at_end =
++        fader && *(const int *)((const char *)fader + 4) == 0x1000;
++    return !(at_end || !fader || !port_stage_object() ||
++             !port_level_is_mounted(data_02092110) ||
++             g_exit_fade_waited >= 2 * 0x1e + 8);
++}
++
+ static int port_level_exit_fade_pending(void)
+ {
+-    static int waited = 0;
++    int &waited = g_exit_fade_waited;
+     static int said = 0;
+     const int want = data_02092110;
+     const void *fader = data_0209f5bc;
+     const int at_end =
+         fader && *(const int *)((const char *)fader + 4) == 0x1000;
+-    if (at_end || !fader || !port_stage_object() ||
+-        !port_level_is_mounted(want) || waited >= 2 * 0x1e + 8) {
++    if (!port_level_exit_fade_waits()) {
+         if (said)
+             std::fprintf(stderr, "  [lvl] exit fade: level %d answered after %d "
+                          "frame(s) (%s)\n", want, waited,
+@@ -2367,6 +2381,34 @@ extern "C" int port_level_change_poll(void)
+     return changed;
+ }
+ 
++/* WILL port_level_change_poll CHANGE SOMETHING THIS FRAME? Read without
++   side effects, just before the poll, for a host that must quiesce what
++   reads the level (the 3DS's present on core 2, its sub-screen worker) only
++   when the level is actually swapped or torn down: a scene crossing due, or a
++   level request whose exit fade is over and whose load hold is not owed or
++   used up. The exit fade (~31 frames) and the hold frames answer 0, as the
++   poll itself returns 0 on them without touching the level. */
++extern "C" int port_level_change_due(void)
++{
++    if (data_02092110 < 0)
++        return port_scene_crossing_due();
++    if (port_level_exit_fade_waits())
++        return 0;
++    if (g_hold_left > 0)
++        return 0;
++    if (g_hold_left < 0) {
++        /* the hold the poll would start now (hold_due sets the colour, which
++           the poll sets again; keep this read free of it) */
++        const int white = g_hold_white, tail = g_hold_tail;
++        const int hold = port_level_hold_due();
++        g_hold_white = white;
++        g_hold_tail = tail;
++        if (hold)
++            return 0;
++    }
++    return 1;
++}
++
+ /* ---- THE LEVEL-TO-SCENE CROSSING (run linkfull, lane GAMEOVER1) -----------
+  *
+  * THE REPORT: "When you die with 0 Lives and get a game over, the game simply
+@@ -2461,13 +2503,23 @@ static int g_crossing_live;       /* the reap pump is running: slot 3 may run
+ extern "C" int port_level_crossing_live(void) { return g_crossing_live; }
+ extern "C" int port_level_crossed_scenes(void) { return g_crossed_scenes; }
+ 
++/* SCENE 1 TOO, when the host says so (port3ds/game/main_game.cpp: the 3DS
++   has no front-door relaunch worth keeping). The pause and level-clear
++   menus' quit rows then cross like the Game Over's QUIT row does: the ROM
++   marks the Stage after its fade, this crossing runs the title and its
++   file select, and the file picked boots through the apply. 0 (the PC
++   port): tests/walk_window.cpp's port_front_end_quit_poll answers it. */
++extern "C" int port_level_quit_crosses = 0;
++
+ static int port_scene_crossing_due(void)
+ {
+     if (data_02092110 >= 0)
+         return 0;                  /* a level change: the apply owns it */
+     const unsigned id = data_02092664;
+-    if (id == 0x187 || id == 1 || id == 3 || id == 4)
++    if (id == 0x187 || id == 3 || id == 4)
+         return 0;                  /* nothing, or a path above owns it */
++    if (id == 1 && !port_level_quit_crosses)
++        return 0;                  /* the front door's quit poll owns it */
+     void *st = port_stage_object();
+     if (!st)
+         return 0;
+diff --git a/port/hal/scene_boot.cpp b/port/hal/scene_boot.cpp
+index 4383ee5..12debb1 100644
+--- a/port/hal/scene_boot.cpp
++++ b/port/hal/scene_boot.cpp
+@@ -884,6 +884,11 @@ extern "C" void Matrix3x3_LoadIdentity(int *m)
+ // PORT_HOST_ABI: hand-asm primitive; src/MultiStore32Bytes.c is an `asm void` block MSVC cannot parse (section 1b), transcribed here rather than compiled.
+ extern "C" void MultiStore32Bytes(unsigned val, int *dst, int len)
+ {
++    // a word of four equal bytes (the boot scene's clears: 0) is the library's fill
++    if (len >= 4 && val == (val & 0xFFu) * 0x01010101u) {
++        memset(dst, (int)(val & 0xFFu), (size_t)(len & ~3));
++        return;
++    }
+     for (int i = 0; i + 4 <= len; i += 4)
+         *dst++ = (int)val;
+ }
+@@ -2023,6 +2028,13 @@ extern "C" int __cdecl l2_eb2c_s10_body(void *s, int frames, int)
+     l2_eb2c_note(4); return l2_eb2c_run_setter(s, (unsigned)frames, 0);
+ }
+ 
++#if defined(SM64DS_HOST_3DS)
++/* ARM: both caller shapes put the receiver in r0 and the two words in r1/r2,
++   which is already the body's own frame -- the x86 trampolines below exist
++   only to tell MSVC's __cdecl and __thiscall callers apart. */
++__attribute__((naked)) static void l2_eb2c_s0c(void) { __asm__ volatile("b l2_eb2c_s0c_body\n"); }
++__attribute__((naked)) static void l2_eb2c_s10(void) { __asm__ volatile("b l2_eb2c_s10_body\n"); }
++#else
+ __declspec(naked) static void l2_eb2c_s0c(void)
+ {
+     __asm {
+@@ -2062,6 +2074,7 @@ __declspec(naked) static void l2_eb2c_s10(void)
+         jmp  l2_eb2c_s10_body
+     }
+ }
++#endif
+ 
+ /* +0x14, +0x18 and +0x1c. The three predicates, through the flat faces two
+    other hal files already own. +0x1c is the one that must NOT be a qualified
+@@ -6004,11 +6017,30 @@ extern "C" int port_scene_layout_two_screen(int scene)
+             (ntr::widescreen && !scene_layout_mg_wide()));
+ }
+ 
++/* THE MINIGAMES WHOSE TOP SCREEN IS A 3D ROOM, drawn wide like a level: the
++   casino's card and Memory games under Luigi (362, 363, 379, 381, 382, 388),
++   the roulette (383) and the 3D ESP lake (389). Their whole top screen is the
++   3D scene with the HUD's sprites over it, and the HUD keeps to the picture's
++   edges at any width. Every other minigame's top screen is a 2D picture drawn
++   for 256 columns (or a 3D model over one, 361, 367, 390), and wide only
++   shows past its edge. The 3DS's 400x240 top screen, measured scene by scene
++   (2026-10-30). */
++static bool scene_layout_wide_3d(int scene)
++{
++    switch (scene) {
++    case 362: case 363: case 379: case 381: case 382: case 383: case 388: case 389:
++        return true;
++    default:
++        return false;
++    }
++}
++
+ /* the presentation field for the same scene: every scene is the DS's own 4:3
+-   centred in the wide framebuffer, only a level keeps the wide field */
++   centred in the wide framebuffer, only a level (and a minigame in a 3D room,
++   above) keeps the wide field */
+ extern "C" int port_scene_layout_native(int scene)
+ {
+-    return scene >= 0 && !scene_layout_mg_wide();
++    return scene >= 0 && !scene_layout_mg_wide() && !scene_layout_wide_3d(scene);
+ }
+ 
+ /* THE LAYOUT, PROPOSED FROM THE ROM'S OWN PREDICATE. src/IsMinigameActorID.c
+@@ -6081,7 +6113,6 @@ extern "C" void port_scene_layout_propose(void)
+        SM64DS_MG_WIDE=1 puts the whole widescreen treatment back for one run --
+        both the field below and this layout term -- so the before and the after
+        can be captured off ONE binary. Unset is the ruling. */
+-    const bool mg_wide = scene_layout_mg_wide();
+     const int two_screen = port_scene_layout_two_screen(scene);
+     /* AND THE PRESENTATION WIDTH, decided in the same place and from the same
+        predicate, because it is the same kind of fact: a per-scene answer the
+@@ -6107,7 +6138,7 @@ extern "C" void port_scene_layout_propose(void)
+        SM64DS_MG_WIDE=1 puts the treatment back for one run, for both halves,
+        so the before and the after can be captured off ONE binary instead of
+        two. Unset is the ruling. */
+-    ntr::set_present_native(scene >= 0 && !mg_wide);
++    ntr::set_present_native(port_scene_layout_native(scene) != 0);
+     hal_sub_screen_set_stacked(two_screen);
+     /* Say the decision once, on the run that made it, beside the [sub] layout
+        line hal/sub_screen.cpp prints for the other half. "the wide field on a
