@@ -13,9 +13,10 @@ port3ds/builder/mac/build/
 
 # Python
 __pycache__/
+/.*
 /build-pcprobe
-/build3ds-wide
-/port-0.9.1
+/build3ds-*
+/port-*
 /port3ds/builder/builder-files
 /build3ds
 *.log
